@@ -91,6 +91,7 @@ def make_project(tmp_path: Path, config_text: str = BASE_CONFIG, n: int = TOY_N)
         task_description="# Task\nUppercase the input text exactly.\n",
         examples=toy_examples(n),
         duplicates=(),
+        project_dir=tmp_path,
     )
 
 
@@ -99,7 +100,7 @@ def make_project(tmp_path: Path, config_text: str = BASE_CONFIG, n: int = TOY_N)
 # --------------------------------------------------------------------------
 
 
-def fake_script_runner(request: RunScriptRequest, scratch_dir: Path) -> ExecutionResult:
+def fake_script_runner(request: RunScriptRequest) -> ExecutionResult:
     """Interprets marker comments instead of spawning subprocesses, so E2E runs
     stay in-process. The real runner is covered in test_io_actions.
 
@@ -136,20 +137,31 @@ class Recorder:
         self.agent_requests.append(request)
         return self.agent_handler(request)
 
-    def run_script(self, request: RunScriptRequest, scratch_dir: Path) -> ExecutionResult:
+    def run_script(self, request: RunScriptRequest) -> ExecutionResult:
         self.script_inputs.append(request.stdin_text)
-        return fake_script_runner(request, scratch_dir)
+        return fake_script_runner(request)
 
     def deps(self) -> ShellDeps:
         return ShellDeps(
             agent_runner=self.run_agent,
             calls_made=lambda: len(self.agent_requests),
+            spend_usd=lambda: 0.01 * len(self.agent_requests),
             script_runner=self.run_script,
-            custom_check_runner=lambda _path, _example, _actual: Passed(),
+            custom_check_runner=lambda _path, _example, _actual, _project: Passed(),
             make_run_id=lambda: "run-test",
-            cli_version=lambda: "claude-stub 0.0",
+            cli_version=lambda: Ok("claude-stub 0.0"),
             echo=self.echoes.append,
         )
+
+
+def is_eval_request(request: AgentTextRequest) -> bool:
+    """True for the evaluation channel (solution-under-test or judge), whose
+    system prompt is never one of the two agent-role prompts."""
+    from rigorloop.core.prompt_calcs import agent_system_prompt
+    from rigorloop.core.types import ExecutorRole, StrategyRole
+
+    roles = {agent_system_prompt(StrategyRole()), agent_system_prompt(ExecutorRole())}
+    return request.system_prompt not in roles
 
 
 # --------------------------------------------------------------------------

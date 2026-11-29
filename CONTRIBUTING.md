@@ -1,9 +1,10 @@
 # Contributing to RigorLoop
 
 Thanks for considering a contribution. This document covers setup and the
-quality gates; the design intent lives in `PLAN.md` and the **hard** coding
-rules live in `CODING_STYLE.md` — read that one before writing code, because
-its functional-core / imperative-shell rules are enforced in review.
+quality gates. The original design plans are archived in `stale_markdowns/`
+(history, not a spec); the **hard** coding rules live in `CODING_STYLE.md` —
+read that one before writing code, because its functional-core /
+imperative-shell rules are enforced in review.
 
 ## Setup
 
@@ -34,7 +35,7 @@ commands directly):
 
 ```bash
 just lint        # ruff check + ruff format --check
-just typecheck   # mypy --strict over src and tests
+just typecheck   # mypy --strict over src and tests (CI: on 3.12, 3.13 and 3.14)
 just test        # pytest with coverage gates: 95% core / 80% overall
 just check       # all three
 just build       # sdist + wheel

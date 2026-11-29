@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -30,6 +31,7 @@ from rigorloop.core.types import (
     RunState,
     ScriptSolution,
     Some,
+    SpendCapReached,
     StopRequested,
     StrategyLogEntry,
     StrategyUnresponsive,
@@ -170,12 +172,25 @@ class TestParseExecutorReply:
             "no fenced block here",
             "```solution\na\n```\n```solution\nb\n```",
             "```solution\nnever closed",
-            "```solution\ncontent\n```\ntrailing prose breaks the contract",
+            "```solution\ncontent ``` not on its own line",
             "```solution\n   \n```",
         ],
     )
     def test_contract_violations(self, bad: str) -> None:
         assert isinstance(strategy_calcs.parse_executor_reply(bad), Err)
+
+    def test_trailing_prose_after_the_closing_fence_is_tolerated(self) -> None:
+        """Regression: a closing sentence used to burn the reformat retry."""
+        reply = "```solution\nprint(1)\n```\n\nLet me know if you want changes!"
+        assert strategy_calcs.parse_executor_reply(reply) == Ok("print(1)")
+
+    def test_nested_fences_with_trailing_prose(self) -> None:
+        body = "# Skill\n\n```python\nprint(1)\n```\n\ndone"
+        reply = f"```solution\n{body}\n```\nThis skill covers every case."
+        assert strategy_calcs.parse_executor_reply(reply) == Ok(body)
+
+    def test_indented_closing_fence(self) -> None:
+        assert strategy_calcs.parse_executor_reply("```solution\nx = 1\n  ```  \n") == Ok("x = 1")
 
 
 class TestParseJudgeReply:
@@ -428,28 +443,55 @@ class TestValidationCohort:
         assert strategy_calcs.validation_cohort(state_with(1), config()) == ()
 
 
+THRESHOLD = 0.9
+
+
 class TestSelectValChampion:
+    def test_moderate_real_gain_on_a_small_set_counts_as_progress(self) -> None:
+        """Regression: on 20 validation examples, 60% -> 85% with no
+        regressions was NOT an improvement under McNemar p < 0.05, so the
+        plateau rule stopped runs that were still improving."""
+        incumbent = validated("old", (True,) * 10, (True,) * 12 + (False,) * 8)
+        challenger = validated("new", (True,) * 10, (True,) * 17 + (False,) * 3)
+        winner, improved = strategy_calcs.select_val_champion(
+            Some(incumbent), challenger, THRESHOLD
+        )
+        assert winner == challenger and improved
+
+    def test_threshold_is_respected(self) -> None:
+        incumbent = validated("old", (True,) * 10, (True,) * 12 + (False,) * 8)
+        challenger = validated("new", (True,) * 10, (True,) * 17 + (False,) * 3)
+        # 5 one-sided wins: posterior 1 - 2^-6 = 0.984 < 0.99.
+        winner, improved = strategy_calcs.select_val_champion(Some(incumbent), challenger, 0.99)
+        assert winner == challenger and not improved  # takes the title on raw rate only
+
     def test_first_champion_counts_as_improvement(self) -> None:
         challenger = validated("a", (True,), (True,))
-        winner, improved = strategy_calcs.select_val_champion(NOTHING, challenger)
+        winner, improved = strategy_calcs.select_val_champion(NOTHING, challenger, THRESHOLD)
         assert winner == challenger and improved
 
     def test_significant_challenger_displaces(self) -> None:
         incumbent = validated("old", (True,) * 8, (False,) * 8)
         challenger = validated("new", (True,) * 8, (True,) * 8)
-        winner, improved = strategy_calcs.select_val_champion(Some(incumbent), challenger)
+        winner, improved = strategy_calcs.select_val_champion(
+            Some(incumbent), challenger, THRESHOLD
+        )
         assert winner == challenger and improved
 
     def test_significantly_worse_challenger_rejected(self) -> None:
         incumbent = validated("old", (True,) * 8, (True,) * 8)
         challenger = validated("new", (True,) * 8, (False,) * 8)
-        winner, improved = strategy_calcs.select_val_champion(Some(incumbent), challenger)
+        winner, improved = strategy_calcs.select_val_champion(
+            Some(incumbent), challenger, THRESHOLD
+        )
         assert winner == incumbent and not improved
 
     def test_within_band_tie_broken_by_validation_rate(self) -> None:
         incumbent = validated("old", (True, True, True, True), (True, True, False, False))
         challenger = validated("new", (True, False, False, False), (True, True, True, False))
-        winner, improved = strategy_calcs.select_val_champion(Some(incumbent), challenger)
+        winner, improved = strategy_calcs.select_val_champion(
+            Some(incumbent), challenger, THRESHOLD
+        )
         assert winner == challenger and not improved
 
     def test_dev_score_never_breaks_the_tie(self) -> None:
@@ -457,13 +499,17 @@ class TestSelectValChampion:
         the incumbent — dev is the metric under selection pressure."""
         incumbent = validated("old", (True, False, False, False), (True, True, True, False))
         challenger = validated("new", (True, True, True, True), (True, True, True, False))
-        winner, improved = strategy_calcs.select_val_champion(Some(incumbent), challenger)
+        winner, improved = strategy_calcs.select_val_champion(
+            Some(incumbent), challenger, THRESHOLD
+        )
         assert winner == incumbent and not improved
 
     def test_within_band_with_lower_val_rate_keeps_incumbent(self) -> None:
         incumbent = validated("old", (True, True, False, False), (True, True, True, False))
         challenger = validated("new", (True, True, True, True), (True, True, False, False))
-        winner, improved = strategy_calcs.select_val_champion(Some(incumbent), challenger)
+        winner, improved = strategy_calcs.select_val_champion(
+            Some(incumbent), challenger, THRESHOLD
+        )
         assert winner == incumbent and not improved
 
 
@@ -473,10 +519,23 @@ class TestStoppingDecision:
         assert decision == Some(BudgetExhausted(4))
         assert strategy_calcs.stopping_decision(state_with(3), config()) == Nothing()
 
-    def test_target_reached_gates_on_the_lower_confidence_bound(self) -> None:
-        text = BASE_CONFIG + "\n[validation.extra]\n"
+    def test_spend_cap(self) -> None:
         parsed = config_calcs.parse_config(
-            text.replace("patience   = 3", "patience   = 3\ntarget_pass_rate = 0.9")
+            BASE_CONFIG.replace("timeout_s  = 30", "timeout_s  = 30\nmax_cost_usd = 5.0")
+        )
+        assert isinstance(parsed, Ok)
+        under = replace(state_with(1), spend_usd=4.99)
+        assert strategy_calcs.stopping_decision(under, parsed.value) == Nothing()
+        over = replace(state_with(1), spend_usd=5.0)
+        assert strategy_calcs.stopping_decision(over, parsed.value) == Some(
+            SpendCapReached(5.0, 5.0)
+        )
+        # No cap configured: spend never stops the run.
+        assert strategy_calcs.stopping_decision(replace(over, spend_usd=1e9), config()) == Nothing()
+
+    def test_target_reached_gates_on_the_lower_confidence_bound(self) -> None:
+        parsed = config_calcs.parse_config(
+            BASE_CONFIG.replace("patience   = 3", "patience   = 3\ntarget_pass_rate = 0.9")
         )
         assert isinstance(parsed, Ok)
         # 4/4 is a perfect point estimate, but its Wilson lower bound (~51%)
@@ -535,6 +594,38 @@ class TestStoppingDecision:
     def test_unresponsive_strategy(self) -> None:
         decision = strategy_calcs.stopping_decision(state_with(1, fallbacks=2), config())
         assert decision == Some(StrategyUnresponsive(2))
+
+
+class TestDecisionRuleWarnings:
+    def test_adequate_validation_set_is_quiet(self) -> None:
+        assert strategy_calcs.decision_rule_warnings(20, config()) == ()
+
+    def test_small_validation_set_needs_a_large_jump(self) -> None:
+        (warning,) = strategy_calcs.decision_rule_warnings(6, config())
+        assert "at least 3 more passes" in warning.message
+        assert "+50%" in warning.message
+
+    def test_tiny_validation_set_can_never_improve(self) -> None:
+        (warning,) = strategy_calcs.decision_rule_warnings(2, config())
+        assert "can never register an improvement" in warning.message
+
+    def test_unreachable_target(self) -> None:
+        parsed = config_calcs.parse_config(
+            BASE_CONFIG.replace("patience   = 3", "patience   = 3\ntarget_pass_rate = 0.95")
+        )
+        assert isinstance(parsed, Ok)
+        messages = [w.message for w in strategy_calcs.decision_rule_warnings(20, parsed.value)]
+        assert len(messages) == 1
+        assert "unreachable" in messages[0] and "at least 73 validation examples" in messages[0]
+        assert strategy_calcs.decision_rule_warnings(73, parsed.value) == ()
+
+    def test_perfect_target_names_no_size(self) -> None:
+        parsed = config_calcs.parse_config(
+            BASE_CONFIG.replace("patience   = 3", "patience   = 3\ntarget_pass_rate = 1.0")
+        )
+        assert isinstance(parsed, Ok)
+        (message,) = [w.message for w in strategy_calcs.decision_rule_warnings(20, parsed.value)]
+        assert "unreachable" in message and "are needed" not in message
 
 
 class TestContextAssembly:

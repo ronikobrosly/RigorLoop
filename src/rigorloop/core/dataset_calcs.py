@@ -1,5 +1,6 @@
 """Pure dataset logic: parsing examples, deduplication, splitting, manifests,
-and statistical power warnings. No I/O; text in, typed values out."""
+resume compatibility, and statistical power warnings. No I/O; text in, typed
+values out."""
 
 from __future__ import annotations
 
@@ -20,9 +21,16 @@ from rigorloop.core.types import (
     InvalidJsonLine,
     MissingField,
     NotAnObject,
+    Nothing,
     Ok,
+    Option,
     PowerWarning,
     Result,
+    ResumeBlocked,
+    ResumeFinding,
+    ResumeNotice,
+    RunConfig,
+    Some,
     Split,
     SplitError,
     SplitManifest,
@@ -164,6 +172,128 @@ def _digest(example: Example) -> ExampleDigest:
     )
 
 
+def text_hash(text: str) -> str:
+    """Content fingerprint for files a run must not silently drift from."""
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def _changed_settings(stored: RunConfig, current: RunConfig) -> tuple[str, ...]:
+    """Names of the config settings that differ, coarsest-safe-first."""
+    pairs: tuple[tuple[str, object, object], ...] = (
+        ("loop.max_loops", stored.loop.max_loops, current.loop.max_loops),
+        (
+            "loop.executors_per_loop",
+            stored.loop.executors_per_loop,
+            current.loop.executors_per_loop,
+        ),
+        (
+            "loop.dev_examples_in_prompt",
+            stored.loop.dev_examples_in_prompt,
+            current.loop.dev_examples_in_prompt,
+        ),
+        (
+            "loop.max_consecutive_eval_failures",
+            stored.loop.max_consecutive_eval_failures,
+            current.loop.max_consecutive_eval_failures,
+        ),
+        (
+            "loop.strategy_full_detail_loops",
+            stored.loop.strategy_full_detail_loops,
+            current.loop.strategy_full_detail_loops,
+        ),
+        ("loop.eval_concurrency", stored.loop.eval_concurrency, current.loop.eval_concurrency),
+        ("validation", stored.validation, current.validation),
+        ("agents.timeout_s", stored.agents.timeout_s, current.agents.timeout_s),
+        ("agents.max_cost_usd", stored.agents.max_cost_usd, current.agents.max_cost_usd),
+    )
+    return tuple(name for name, old, new in pairs if old != new)
+
+
+def _blocking_config_changes(stored: RunConfig, current: RunConfig) -> tuple[str, ...]:
+    """Settings whose change makes earlier scores incomparable with later ones."""
+    pairs: tuple[tuple[str, object, object], ...] = (
+        ("task", stored.task, current.task),
+        ("split", stored.split, current.split),
+        ("checks", stored.checks, current.checks),
+        ("agents.model", stored.agents.model, current.agents.model),
+        ("agents.extra_args", stored.agents.extra_args, current.agents.extra_args),
+    )
+    return tuple(name for name, old, new in pairs if old != new)
+
+
+def resume_findings(
+    stored_manifest: SplitManifest,
+    current_manifest: SplitManifest,
+    stored_config: RunConfig,
+    current_config: RunConfig,
+    stored_task_hash: Option[str],
+    current_task_hash: str,
+) -> tuple[ResumeFinding, ...]:
+    """Everything that differs between the run on disk and the project now.
+
+    Blocked: anything that would make scores from before and after the resume
+    incomparable (split membership/content, the task, the checks, the
+    evaluating model or its CLI arguments). Notice: harmless differences —
+    the claude CLI binary version, or budget/cadence knobs such as raising
+    max_loops to extend a run."""
+    split_same = (
+        stored_manifest.dev == current_manifest.dev
+        and stored_manifest.val == current_manifest.val
+        and stored_manifest.test == current_manifest.test
+    )
+    split_finding: tuple[ResumeFinding, ...] = (
+        ()
+        if split_same
+        else (
+            ResumeBlocked(
+                "the examples file or split settings changed since this run started; "
+                "resuming would mix examples across the dev/validation/test splits"
+            ),
+        )
+    )
+    task_finding: tuple[ResumeFinding, ...]
+    match stored_task_hash:
+        case Some(stored_hash) if stored_hash != current_task_hash:
+            task_finding = (ResumeBlocked("the task description changed since this run started"),)
+        case Some(_):
+            task_finding = ()
+        case Nothing():
+            task_finding = (
+                ResumeNotice(
+                    "this run predates task fingerprinting; cannot verify that the task "
+                    "description is unchanged"
+                ),
+            )
+    blocking = _blocking_config_changes(stored_config, current_config)
+    config_block: tuple[ResumeFinding, ...] = (
+        (
+            ResumeBlocked(
+                "rigorloop.toml changed in settings that define the evaluation: "
+                + ", ".join(blocking)
+            ),
+        )
+        if blocking
+        else ()
+    )
+    harmless = _changed_settings(stored_config, current_config)
+    config_notice: tuple[ResumeFinding, ...] = (
+        (ResumeNotice("continuing with changed settings: " + ", ".join(harmless)),)
+        if harmless
+        else ()
+    )
+    version_notice: tuple[ResumeFinding, ...] = (
+        (
+            ResumeNotice(
+                f"claude CLI version changed from {stored_manifest.cli_version} to "
+                f"{current_manifest.cli_version}; both are recorded in the report"
+            ),
+        )
+        if stored_manifest.cli_version != current_manifest.cli_version
+        else ()
+    )
+    return (*split_finding, *task_finding, *config_block, *config_notice, *version_notice)
+
+
 def manifest_matches(manifest: SplitManifest, split: Split) -> bool:
     """True iff the split's membership and contents match the manifest exactly."""
     return (
@@ -174,8 +304,11 @@ def manifest_matches(manifest: SplitManifest, split: Split) -> bool:
 
 
 def power_warnings(split: Split, threshold: float = 0.10) -> tuple[PowerWarning, ...]:
-    """Warn when a split is too small to distinguish meaningful pass-rate
-    differences. Half-width is the worst-case (p=0.5) 95% margin ~1.96*sqrt(.25/n)."""
+    """Warn when a split is too small to pin down a pass rate. Half-width is
+    the worst-case (p=0.5) 95% margin ~1.96*sqrt(.25/n) of ONE pass rate; the
+    smallest reliably detectable difference between two candidates is larger
+    still, so the message says so instead of quoting the half-width as a
+    detectable difference."""
     sizes = (("dev", len(split.dev)), ("validation", len(split.val)), ("test", len(split.test)))
     widths = tuple((name, n, 1.96 * math.sqrt(0.25 / n)) for name, n in sizes)
     return tuple(
@@ -184,8 +317,10 @@ def power_warnings(split: Split, threshold: float = 0.10) -> tuple[PowerWarning,
             n=n,
             half_width=hw,
             message=(
-                f"{name} set of {n} examples can only distinguish pass-rate "
-                f"differences of ~±{round(hw * 100)} points"
+                f"{name} set of {n} examples pins a pass rate down only to about "
+                f"±{round(hw * 100)} points (95% interval, worst case); differences "
+                "between candidates smaller than that are generally indistinguishable "
+                "from noise"
             ),
         )
         for name, n, hw in widths

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import subprocess
 import time
 from collections.abc import Callable
@@ -25,6 +26,7 @@ from rigorloop.core import (
 )
 from rigorloop.core.types import (
     NOTHING,
+    AgentCallError,
     AgentConfig,
     AgentContextPrompt,
     AgentTextRequest,
@@ -39,6 +41,7 @@ from rigorloop.core.types import (
     DuplicateWarning,
     Err,
     EvalPrompt,
+    ExactMatch,
     Example,
     ExampleParseError,
     ExampleResult,
@@ -49,17 +52,24 @@ from rigorloop.core.types import (
     GuidanceSolution,
     InvalidJsonLine,
     InvalidValue,
+    JsonEquality,
     JudgeVerdict,
     LeaderboardEntry,
     LlmJudge,
     MissingField,
     MissingKey,
     NamedOutcome,
+    NormalizedMatch,
     NotAnObject,
     Nothing,
+    NumericTolerance,
     Ok,
     Option,
+    RegexMatch,
     Result,
+    ResumeBlocked,
+    ResumeFinding,
+    ResumeNotice,
     RunConfig,
     RunScriptRequest,
     RunState,
@@ -67,6 +77,7 @@ from rigorloop.core.types import (
     SkillSolution,
     Some,
     Split,
+    SplitManifest,
     StopReason,
     StopRequested,
     StrategyDecision,
@@ -74,6 +85,7 @@ from rigorloop.core.types import (
     StrategyRequestedStop,
     TomlSyntax,
     TooFewExamples,
+    UnknownKey,
     ValCheckpoint,
     ValidatedCandidate,
 )
@@ -89,11 +101,12 @@ class ShellDeps:
     """Injected effects: tests swap in fakes, main() wires the real ones."""
 
     agent_runner: agent_calls.AgentRunner
-    calls_made: Callable[[], int]
-    script_runner: Callable[[RunScriptRequest, Path], ExecutionResult]
-    custom_check_runner: Callable[[str, Example, str], CheckOutcome]
+    calls_made: Callable[[], int]  # this process only; RunState holds the total
+    spend_usd: Callable[[], float]  # this process only; RunState holds the total
+    script_runner: Callable[[RunScriptRequest], ExecutionResult]
+    custom_check_runner: Callable[[str, Example, str, Path], CheckOutcome]
     make_run_id: Callable[[], str]
-    cli_version: Callable[[], str]
+    cli_version: Callable[[], Result[str, str]]  # Err: the CLI cannot be launched
     echo: Callable[[str], None]
 
 
@@ -103,12 +116,18 @@ class ShellDeps:
 
 
 def _request_from_context(prompt: AgentContextPrompt, agents: AgentConfig) -> AgentTextRequest:
-    return AgentTextRequest(prompt.text, NOTHING, agents.model, agents.timeout_s)
+    return AgentTextRequest(
+        prompt.text,
+        prompt_calcs.agent_system_prompt(prompt.role),
+        agents.model,
+        agents.timeout_s,
+        agents.extra_args,
+    )
 
 
 def _request_from_eval(prompt: EvalPrompt, agents: AgentConfig) -> AgentTextRequest:
     return AgentTextRequest(
-        prompt.user_prompt, prompt.system_prompt, agents.model, agents.timeout_s
+        prompt.user_prompt, prompt.system_prompt, agents.model, agents.timeout_s, agents.extra_args
     )
 
 
@@ -162,17 +181,13 @@ def _produce_output(
     script_path: Option[Path],
     config: RunConfig,
     deps: ShellDeps,
-    scratch_dir: Path,
 ) -> ExecutionResult:
     match candidate.kind:
         case ScriptSolution():
             match script_path:
                 case Some(path):
                     return deps.script_runner(
-                        RunScriptRequest(
-                            str(path), example.input_text, io_actions.SCRIPT_TIMEOUT_S
-                        ),
-                        scratch_dir,
+                        RunScriptRequest(str(path), example.input_text, io_actions.SCRIPT_TIMEOUT_S)
                     )
                 case Nothing():
                     return ExecutionFailed("script was never materialized (internal error)")
@@ -192,14 +207,23 @@ def _check_outcomes(
     actual: str,
     config: RunConfig,
     deps: ShellDeps,
+    project_dir: Path,
 ) -> tuple[NamedOutcome, ...]:
     def outcome(name: str, check: Check) -> NamedOutcome:
         match check:
             case LlmJudge():
                 return NamedOutcome(name, _judge_outcome(check, example, actual, config, deps))
             case CustomPython(script_path):
-                return NamedOutcome(name, deps.custom_check_runner(script_path, example, actual))
-            case _:
+                return NamedOutcome(
+                    name, deps.custom_check_runner(script_path, example, actual, project_dir)
+                )
+            case (
+                ExactMatch()
+                | NormalizedMatch()
+                | JsonEquality()
+                | RegexMatch()
+                | NumericTolerance()
+            ):
                 return NamedOutcome(
                     name,
                     scoring_calcs.evaluate_deterministic_check(
@@ -213,12 +237,17 @@ def _check_outcomes(
 def _evaluate_candidate(
     candidate: Candidate,
     examples: tuple[Example, ...],
-    config: RunConfig,
+    project: LoadedProject,
     deps: ShellDeps,
     work_dir: Path,
 ) -> tuple[tuple[ExampleResult, ...], bool]:
     """Evaluate one candidate on every example (sorted by id), short-circuiting
-    after max_consecutive_eval_failures consecutive execution failures."""
+    after max_consecutive_eval_failures consecutive execution failures.
+
+    Examples run in parallel chunks of loop.eval_concurrency; the core decides
+    where the one-at-a-time protocol would have stopped, so the results and
+    the abort point are identical to a sequential evaluation."""
+    config = project.config
     checks = scoring_calcs.named_checks(config.checks)
     check_names = tuple(name for name, _ in checks)
     ordered = tuple(sorted(examples, key=lambda e: e.example_id))
@@ -228,26 +257,31 @@ def _evaluate_candidate(
         path = work_dir / io_actions.solution_filename(candidate.kind)
         io_actions.write_text(path, candidate.content)
         script_path = Some(path)
-    scratch_dir = work_dir / "scratch"
 
-    # Local mutable accumulation: this is the shell's evaluation drive loop.
-    results: list[ExampleResult] = []
-    consecutive_failures = 0
-    aborted = False
-    for example in ordered:
-        if consecutive_failures >= config.loop.max_consecutive_eval_failures:
-            aborted = True
-            break
-        execution = _produce_output(candidate, example, script_path, config, deps, scratch_dir)
+    def evaluate(example: Example) -> ExampleResult:
+        execution = _produce_output(candidate, example, script_path, config, deps)
         match execution:
             case ExecutionFailed(detail):
-                consecutive_failures += 1
                 outcomes = scoring_calcs.execution_failure_outcomes(check_names, detail)
             case ExecutionOk(actual):
-                consecutive_failures = 0
-                outcomes = _check_outcomes(checks, example, actual, config, deps)
-        results.append(ExampleResult(example.example_id, execution, outcomes))
-    return tuple(results), aborted
+                outcomes = _check_outcomes(
+                    checks, example, actual, config, deps, project.project_dir
+                )
+        return ExampleResult(example.example_id, execution, outcomes)
+
+    chunk = config.loop.eval_concurrency
+    # Local accumulation: this is the shell's evaluation drive loop.
+    results: tuple[ExampleResult, ...] = ()
+    for start in range(0, len(ordered), chunk):
+        batch = agent_calls.run_concurrently(ordered[start : start + chunk], evaluate, chunk)
+        results = (*results, *batch)
+        failures = tuple(isinstance(r.execution, ExecutionFailed) for r in results)
+        match scoring_calcs.streak_cutoff(failures, config.loop.max_consecutive_eval_failures):
+            case Some(cutoff):
+                return results[:cutoff], cutoff < len(ordered)
+            case Nothing():
+                pass
+    return results, False
 
 
 def _score(
@@ -274,6 +308,9 @@ def _format_config_error(error: ConfigParseError) -> str:
             return f"rigorloop.toml is missing required key: {key}"
         case InvalidValue(key, detail):
             return f"rigorloop.toml has an invalid value for {key}: {detail}"
+        case UnknownKey(key, suggestion):
+            hint = f" (did you mean {suggestion.value!r}?)" if isinstance(suggestion, Some) else ""
+            return f"rigorloop.toml has an unknown key {key!r}{hint}"
 
 
 def _format_example_error(error: ExampleParseError) -> str:
@@ -293,6 +330,7 @@ class LoadedProject:
     task_description: str
     examples: tuple[Example, ...]
     duplicates: tuple[DuplicateWarning, ...]
+    project_dir: Path
 
 
 def _load_project(
@@ -314,6 +352,17 @@ def _load_project(
     if not task_path.is_file():
         echo(f"error: task description file {task_path} not found")
         return None
+    missing_checks = [
+        c.script_path
+        for c in config.checks
+        if isinstance(c, CustomPython) and not (project_dir / c.script_path).is_file()
+    ]
+    if missing_checks:
+        echo(
+            "error: custom_python check script(s) not found relative to the project "
+            f"directory {project_dir}: {', '.join(missing_checks)}"
+        )
+        return None
     examples_path = project_dir / config.task.examples_file
     if not examples_path.is_file():
         echo(f"error: examples file {examples_path} not found")
@@ -332,6 +381,7 @@ def _load_project(
         task_description=task_path.read_text(encoding="utf-8"),
         examples=unique,
         duplicates=duplicates,
+        project_dir=project_dir,
     )
 
 
@@ -389,6 +439,36 @@ def _strategy_decision(
             return NOTHING, f"(transport error: {error})"
 
 
+def _executor_solution(
+    reply: Result[str, AgentCallError],
+    prompt: AgentContextPrompt,
+    config: RunConfig,
+    deps: ShellDeps,
+) -> Result[str, str]:
+    """An executor's solution text, after at most one reformat retry; Err
+    carries why the candidate is unusable."""
+    match reply:
+        case Err(transport_error):
+            return Err(str(transport_error))
+        case Ok(text):
+            pass
+    match strategy_calcs.parse_executor_reply(text):
+        case Ok(solution):
+            return Ok(solution)
+        case Err(malformed):
+            retry_prompt = prompt_calcs.reformat_context_prompt(prompt, malformed.detail)
+    match deps.agent_runner(_request_from_context(retry_prompt, config.agents)):
+        case Err(retry_error):
+            return Err(str(retry_error))
+        case Ok(retry_text):
+            pass
+    match strategy_calcs.parse_executor_reply(retry_text):
+        case Ok(solution):
+            return Ok(solution)
+        case Err(again):
+            return Err(str(again))
+
+
 # --------------------------------------------------------------------------
 # The run protocol
 # --------------------------------------------------------------------------
@@ -428,11 +508,21 @@ def execute_run(
             f"appears {duplicate.occurrences} times"
         )
 
-    cli_version = deps.cli_version()
+    for rule_warning in strategy_calcs.decision_rule_warnings(len(split.val), config):
+        deps.echo(f"decision-rule warning: {rule_warning.message}")
+
+    match deps.cli_version():
+        case Err(launch_error):
+            deps.echo(f"error: {launch_error}")
+            return _EXIT_ERROR
+        case Ok(cli_version):
+            pass
     manifest = dataset_calcs.build_manifest(
         split, config.split.ratios, config.split.seed, config.agents.model, cli_version
     )
+    task_hash = dataset_calcs.text_hash(project.task_description)
 
+    committed_stop: Option[StopReason] = NOTHING
     match resume_run_id:
         case Some(existing_id):
             run_id = existing_id
@@ -445,29 +535,42 @@ def execute_run(
             if (run_path / "final" / "report.md").is_file():
                 deps.echo(f"error: run {run_id} is already finalized")
                 return _EXIT_ERROR
-            stored_manifest = io_actions.read_json(manifest_path)
-            if not isinstance(stored_manifest, dict) or stored_manifest.get(
-                "manifest"
-            ) != io_actions.manifest_to_json(manifest):
+            loaded = _load_resumable(run_path, manifest, project, task_hash)
+            if loaded is None:
                 deps.echo(
-                    "error: the examples file or split config changed since this run "
-                    "started; resuming would reshuffle examples across splits. Aborting."
+                    f"error: run {run_id} has corrupt state.json, manifest.json or winner.json"
                 )
                 return _EXIT_ERROR
-            stored_state = io_actions.read_json(state_path)
-            if not isinstance(stored_state, dict):
-                deps.echo("error: state.json is corrupt")
+            state, findings, committed_stop, versions_seen = loaded
+            blocked = [f.detail for f in findings if isinstance(f, ResumeBlocked)]
+            for finding in findings:
+                match finding:
+                    case ResumeNotice(detail):
+                        deps.echo(f"note: {detail}")
+                    case ResumeBlocked(detail):
+                        deps.echo(f"error: {detail}")
+            if blocked:
+                deps.echo(
+                    "error: refusing to resume: scores from before and after the resume "
+                    "would not be comparable. Start a new run instead."
+                )
                 return _EXIT_ERROR
-            state = io_actions.state_from_json(stored_state)
+            if cli_version not in versions_seen:
+                _record_cli_version(manifest_path, (*versions_seen, cli_version))
             deps.echo(f"resuming run {run_id} at loop {state.loops_completed + 1}")
         case Nothing():
             run_id = deps.make_run_id()
             run_path = io_actions.run_dir(project_dir, run_id)
+            if run_path.exists():
+                deps.echo(f"error: run directory {run_path} already exists")
+                return _EXIT_ERROR
             io_actions.write_json(
                 run_path / "manifest.json",
                 {
                     "manifest": io_actions.manifest_to_json(manifest),
                     "config_snapshot": project.config_text,
+                    "task_hash": task_hash,
+                    "cli_versions_seen": [cli_version],
                 },
             )
             for name, examples in (
@@ -482,6 +585,27 @@ def execute_run(
                 f"test {len(split.test)} examples"
             )
 
+    # Agent calls and spend are cumulative across resumes: the injected
+    # counters restart with each process, the persisted state does not.
+    base_calls, base_spend = state.agent_calls_made, state.spend_usd
+
+    def account(current: RunState) -> RunState:
+        return replace(
+            current,
+            agent_calls_made=base_calls + deps.calls_made(),
+            spend_usd=base_spend + deps.spend_usd(),
+        )
+
+    match committed_stop:
+        case Some(stop_after_commit):
+            # A winner was committed before a crash: never re-select, go
+            # straight to (or back into) the one-shot test evaluation.
+            return _finalize(
+                project, split, run_path, run_id, state, stop_after_commit, deps, account
+            )
+        case Nothing():
+            pass
+
     dev_examples = tuple(d.example for d in split.dev)
     val_examples = tuple(v.example for v in split.val)
     check_pairs = scoring_calcs.named_checks(config.checks)
@@ -489,6 +613,7 @@ def execute_run(
 
     stop_reason: StopReason | None = None
     while stop_reason is None:
+        state = account(state)
         pre_stop = strategy_calcs.stopping_decision(state, config)
         match pre_stop:
             case Some(reason):
@@ -529,7 +654,7 @@ def execute_run(
                 loops_completed=loop_index,
                 consecutive_fallbacks=consecutive_fallbacks,
             )
-            io_actions.write_json(run_path / "state.json", io_actions.state_to_json(state))
+            io_actions.write_json(run_path / "state.json", io_actions.state_to_json(account(state)))
             continue
 
         match decision:
@@ -552,7 +677,9 @@ def execute_run(
                 io_actions.append_jsonl(
                     run_path / "strategy_log.jsonl", io_actions.log_entry_to_json(stop_entry)
                 )
-                io_actions.write_json(run_path / "state.json", io_actions.state_to_json(state))
+                io_actions.write_json(
+                    run_path / "state.json", io_actions.state_to_json(account(state))
+                )
                 continue
             case ContinueDecision():
                 pass
@@ -591,29 +718,7 @@ def execute_run(
         n_malformed = 0
         for directive, ex_prompt, reply in zip(directives, executor_prompts, replies, strict=True):
             candidate_id = f"cand-{directive.directive_id}"
-            content: Result[str, object]
-            match reply:
-                case Ok(text):
-                    content = strategy_calcs.parse_executor_reply(text)
-                    match content:
-                        case Err(malformed_reply):
-                            retry = deps.agent_runner(
-                                _request_from_context(
-                                    prompt_calcs.reformat_context_prompt(
-                                        ex_prompt, malformed_reply.detail
-                                    ),
-                                    config.agents,
-                                )
-                            )
-                            match retry:
-                                case Ok(retry_text):
-                                    content = strategy_calcs.parse_executor_reply(retry_text)
-                                case Err(error):
-                                    content = Err(error)
-                        case Ok(_):
-                            pass
-                case Err(error):
-                    content = Err(error)
+            content = _executor_solution(reply, ex_prompt, config, deps)
             match content:
                 case Ok(solution_text):
                     candidates.append(
@@ -637,7 +742,9 @@ def execute_run(
         for candidate in candidates:
             deps.echo(f"loop {loop_index}: evaluating {candidate.candidate_id} on dev")
             cand_path = io_actions.candidate_dir(run_path, loop_index, candidate.candidate_id)
-            results, aborted = _evaluate_candidate(candidate, dev_examples, config, deps, cand_path)
+            results, aborted = _evaluate_candidate(
+                candidate, dev_examples, project, deps, cand_path
+            )
             score = _score(results, dev_examples, config.checks, aborted)
             io_actions.write_text(
                 cand_path / io_actions.solution_filename(candidate.kind), candidate.content
@@ -708,7 +815,7 @@ def execute_run(
                 )
                 val_path = loop_path / "validation" / entry.candidate_id
                 val_results, val_aborted = _evaluate_candidate(
-                    val_candidate, val_examples, config, deps, val_path
+                    val_candidate, val_examples, project, deps, val_path
                 )
                 val_score = _score(val_results, val_examples, config.checks, val_aborted)
                 challenger = ValidatedCandidate(
@@ -719,7 +826,7 @@ def execute_run(
                     val_score=val_score,
                 )
                 winner, improved = strategy_calcs.select_val_champion(
-                    state.val_champion, challenger
+                    state.val_champion, challenger, config.validation.improvement_probability
                 )
                 checkpoint = ValCheckpoint(
                     loop_index=loop_index,
@@ -754,7 +861,7 @@ def execute_run(
             val_summary=val_summary,
             fallback=fallback_used,
         )
-        state = replace(state, strategy_log=(*state.strategy_log, entry_log))
+        state = account(replace(state, strategy_log=(*state.strategy_log, entry_log)))
 
         io_actions.append_jsonl(
             run_path / "strategy_log.jsonl", io_actions.log_entry_to_json(entry_log)
@@ -765,34 +872,114 @@ def execute_run(
         )
         io_actions.write_json(run_path / "state.json", io_actions.state_to_json(state))
 
-    return _finalize(project, split, run_path, run_id, state, stop_reason, deps)
+    return _finalize(project, split, run_path, run_id, state, stop_reason, deps, account)
 
 
-def _finalize(
+def _load_resumable(
+    run_path: Path, manifest: SplitManifest, project: LoadedProject, task_hash: str
+) -> tuple[RunState, tuple[ResumeFinding, ...], Option[StopReason], tuple[str, ...]] | None:
+    """Read a run's persisted state and compare it with the project now.
+    None means the artifacts are corrupt (missing keys, wrong types)."""
+    try:
+        stored = io_actions.read_json(run_path / "manifest.json")
+        stored_state = io_actions.read_json(run_path / "state.json")
+        if not isinstance(stored, dict) or not isinstance(stored_state, dict):
+            return None
+        inner = stored["manifest"]
+        if not isinstance(inner, dict):
+            return None
+        stored_manifest = io_actions.manifest_from_json(inner)
+        state = io_actions.state_from_json(stored_state)
+        committed: Option[StopReason] = NOTHING
+        winner_path = run_path / "final" / "winner.json"
+        if winner_path.is_file():
+            committed = Some(_load_commitment(winner_path)[1])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    raw_hash = stored.get("task_hash")
+    raw_versions = stored.get("cli_versions_seen")
+    versions = (
+        tuple(str(v) for v in raw_versions)
+        if isinstance(raw_versions, list)
+        else (stored_manifest.cli_version,)
+    )
+    snapshot = stored.get("config_snapshot")
+    snapshot_text = snapshot if isinstance(snapshot, str) else ""
+    findings: tuple[ResumeFinding, ...]
+    match config_calcs.parse_config(snapshot_text):
+        case Ok(stored_config):
+            findings = dataset_calcs.resume_findings(
+                stored_manifest,
+                manifest,
+                stored_config,
+                project.config,
+                Some(raw_hash) if isinstance(raw_hash, str) else NOTHING,
+                task_hash,
+            )
+        case Err(_):
+            # A snapshot this version cannot parse (or none at all) can only
+            # be trusted if the text is byte-identical.
+            findings = (
+                ()
+                if snapshot_text == project.config_text
+                else (
+                    ResumeBlocked(
+                        "rigorloop.toml changed, and the run's stored config snapshot "
+                        "cannot be parsed by this version to tell whether it matters"
+                    ),
+                )
+            )
+    return state, findings, committed, versions
+
+
+def _record_cli_version(manifest_path: Path, versions: tuple[str, ...]) -> None:
+    stored = io_actions.read_json(manifest_path)
+    if isinstance(stored, dict):
+        io_actions.write_json(manifest_path, {**stored, "cli_versions_seen": list(versions)})
+
+
+def _cli_versions_text(run_path: Path) -> str:
+    """Every claude CLI version that worked on this run (resumes can span
+    upgrades), for the report's provenance line."""
+    manifest_path = run_path / "manifest.json"
+    try:
+        stored = io_actions.read_json(manifest_path) if manifest_path.is_file() else None
+    except (OSError, ValueError):
+        return "unknown"
+    if not isinstance(stored, dict):
+        return "unknown"
+    versions = stored.get("cli_versions_seen")
+    if isinstance(versions, list) and versions:
+        return ", ".join(str(v) for v in versions)
+    inner = stored.get("manifest")
+    return str(inner.get("cli_version", "unknown")) if isinstance(inner, dict) else "unknown"
+
+
+def _load_commitment(path: Path) -> tuple[ValidatedCandidate, StopReason]:
+    """Raises ValueError/KeyError/TypeError on a corrupt commitment."""
+    data = io_actions.read_json(path)
+    if not isinstance(data, dict):
+        raise ValueError("winner.json is not an object")
+    winner_raw, stop_raw = data["winner"], data["stop_reason"]
+    if not isinstance(winner_raw, dict) or not isinstance(stop_raw, dict):
+        raise ValueError("winner.json fields are not objects")
+    return io_actions.validated_from_json(winner_raw), io_actions.stop_reason_from_json(stop_raw)
+
+
+def _select_winner(
     project: LoadedProject,
     split: Split,
     run_path: Path,
-    run_id: str,
     state: RunState,
-    stop_reason: StopReason,
     deps: ShellDeps,
-) -> int:
-    config = project.config
-    deps.echo(f"stopping: {report_calcs.stop_reason_label(stop_reason)}")
-    if not state.leaderboard:
-        deps.echo("no scored candidates were produced; nothing to finalize")
-        return _EXIT_NO_RESULT
-
-    val_examples = tuple(v.example for v in split.val)
-    test_examples = tuple(t.example for t in split.test)
-
-    winner: ValidatedCandidate
+) -> tuple[ValidatedCandidate, RunState]:
     match state.val_champion:
         case Some(champion):
-            winner = champion
+            return champion, state
         case Nothing():
             # No checkpoint ever ran (e.g. a very short run): selection on
             # validation is mandatory, so run one final peek now.
+            val_examples = tuple(v.example for v in split.val)
             entry = state.leaderboard[0]
             deps.echo(f"final validation peek at {entry.candidate_id}")
             candidate = Candidate(
@@ -803,65 +990,111 @@ def _finalize(
                 "final-validation",
             )
             results, aborted = _evaluate_candidate(
-                candidate, val_examples, config, deps, run_path / "final" / "validation"
+                candidate, val_examples, project, deps, run_path / "final" / "validation"
             )
             winner = ValidatedCandidate(
                 candidate_id=entry.candidate_id,
                 kind=entry.kind,
                 content=entry.content,
                 dev_score=entry.score,
-                val_score=_score(results, val_examples, config.checks, aborted),
+                val_score=_score(results, val_examples, project.config.checks, aborted),
             )
-            state = replace(state, val_champion=Some(winner), peeks_used=state.peeks_used + 1)
+            return winner, replace(
+                state, val_champion=Some(winner), peeks_used=state.peeks_used + 1
+            )
 
-    # The only time test examples are ever read after splitting: a pure
-    # harness computation, run exactly once. No agent sees test results.
-    deps.echo(f"evaluating winner {winner.candidate_id} on the test set (once)")
-    test_candidate = Candidate(
-        winner.candidate_id, state.loops_completed, winner.kind, winner.content, "final-test"
-    )
-    test_results, test_aborted = _evaluate_candidate(
-        test_candidate, test_examples, config, deps, run_path / "final" / "test"
-    )
-    test_score = _score(test_results, test_examples, config.checks, test_aborted)
 
-    manifest_data = io_actions.read_json(run_path / "manifest.json")
-    manifest_inner = manifest_data.get("manifest") if isinstance(manifest_data, dict) else None
-    cli_version = (
-        str(manifest_inner.get("cli_version", "unknown"))
-        if isinstance(manifest_inner, dict)
-        else "unknown"
-    )
+def _finalize(
+    project: LoadedProject,
+    split: Split,
+    run_path: Path,
+    run_id: str,
+    state: RunState,
+    stop_reason: StopReason,
+    deps: ShellDeps,
+    account: Callable[[RunState], RunState],
+) -> int:
+    """Commit the winner, evaluate it on the test set exactly once, report.
 
+    Each step persists before the next begins, so a crash anywhere resumes
+    without re-selecting the winner and without a second look at the test
+    set: winner.json is the commitment, test_results.json the one result."""
+    config = project.config
+    final_dir = run_path / "final"
+    commitment_path = final_dir / "winner.json"
+    results_path = final_dir / "test_results.json"
+    deps.echo(f"stopping: {report_calcs.stop_reason_label(stop_reason)}")
+
+    winner: ValidatedCandidate
+    if commitment_path.is_file():
+        winner, stop_reason = _load_commitment(commitment_path)
+        deps.echo(f"resuming finalization of committed winner {winner.candidate_id}")
+    else:
+        if not state.leaderboard:
+            deps.echo("no scored candidates were produced; nothing to finalize")
+            return _EXIT_NO_RESULT
+        winner, state = _select_winner(project, split, run_path, state, deps)
+        state = account(state)
+        io_actions.write_json(run_path / "state.json", io_actions.state_to_json(state))
+        io_actions.write_json(
+            commitment_path,
+            {
+                "winner": io_actions.validated_to_json(winner),
+                "stop_reason": io_actions.stop_reason_to_json(stop_reason),
+            },
+        )
+
+    test_score: CandidateScore
+    if results_path.is_file():
+        stored_results = io_actions.read_json(results_path)
+        raw_score = stored_results.get("test_score") if isinstance(stored_results, dict) else None
+        if not isinstance(raw_score, dict):
+            deps.echo("error: final/test_results.json is corrupt; refusing to re-test")
+            return _EXIT_ERROR
+        test_score = io_actions.score_from_json(raw_score)
+        deps.echo("test set already evaluated for this run; reusing the stored result")
+    else:
+        # The only time test examples are ever read after splitting: a pure
+        # harness computation, run exactly once. No agent sees test results.
+        deps.echo(f"evaluating winner {winner.candidate_id} on the test set (once)")
+        test_examples = tuple(t.example for t in split.test)
+        test_candidate = Candidate(
+            winner.candidate_id, state.loops_completed, winner.kind, winner.content, "final-test"
+        )
+        test_results, test_aborted = _evaluate_candidate(
+            test_candidate, test_examples, project, deps, final_dir / "test"
+        )
+        test_score = _score(test_results, test_examples, config.checks, test_aborted)
+        state = account(state)
+        io_actions.write_json(
+            results_path,
+            {
+                "run_id": run_id,
+                "stop_reason": io_actions.stop_reason_to_json(stop_reason),
+                "winner": io_actions.validated_to_json(winner),
+                "test_score": io_actions.score_to_json(test_score),
+                "agent_calls_made": state.agent_calls_made,
+                "spend_usd": state.spend_usd,
+            },
+        )
+
+    state = account(state)
     report = report_calcs.render_report(
         run_id=run_id,
         kind=winner.kind,
         eval_model=config.agents.model,
-        cli_version=cli_version,
+        cli_version=_cli_versions_text(run_path),
         stop_reason=stop_reason,
         winner=winner,
         test_score=test_score,
         state=state,
-        agent_calls_made=deps.calls_made(),
     )
-    io_actions.write_text(
-        run_path / "final" / io_actions.solution_filename(winner.kind), winner.content
-    )
-    io_actions.write_json(
-        run_path / "final" / "test_results.json",
-        {
-            "run_id": run_id,
-            "stop_reason": io_actions.stop_reason_to_json(stop_reason),
-            "winner": io_actions.validated_to_json(winner),
-            "test_score": io_actions.score_to_json(test_score),
-            "agent_calls_made": deps.calls_made(),
-        },
-    )
-    io_actions.write_text(run_path / "final" / "report.md", report)
+    io_actions.write_text(final_dir / io_actions.solution_filename(winner.kind), winner.content)
     io_actions.write_json(run_path / "state.json", io_actions.state_to_json(state))
+    io_actions.write_text(final_dir / "report.md", report)
 
-    deps.echo(f"final artifact: {run_path / 'final' / io_actions.solution_filename(winner.kind)}")
-    deps.echo(f"report: {run_path / 'final' / 'report.md'}")
+    deps.echo(f"final artifact: {final_dir / io_actions.solution_filename(winner.kind)}")
+    deps.echo(f"report: {final_dir / 'report.md'}")
     deps.echo(
         f"test pass rate: {test_score.pass_rate:.1%} "
         f"[{test_score.ci_low:.1%}, {test_score.ci_high:.1%}]"
@@ -892,7 +1125,12 @@ def _cmd_init(project_dir: Path, echo: Callable[[str], None]) -> int:
     return _EXIT_OK
 
 
-def _cmd_check(project_dir: Path, config_file: str, echo: Callable[[str], None]) -> int:
+def _cmd_check(
+    project_dir: Path,
+    config_file: str,
+    echo: Callable[[str], None],
+    cli_version: Callable[[], Result[str, str]],
+) -> int:
     project = _load_project(project_dir, config_file, echo)
     if project is None:
         return _EXIT_ERROR
@@ -910,10 +1148,17 @@ def _cmd_check(project_dir: Path, config_file: str, echo: Callable[[str], None])
             n_test=len(split.test),
             duplicates=project.duplicates,
             warnings=dataset_calcs.power_warnings(split),
+            rule_warnings=strategy_calcs.decision_rule_warnings(len(split.val), project.config),
             budget=budget,
             model=project.config.agents.model,
         )
     )
+    # `check` spends no tokens, so a missing CLI is a warning here, not an error.
+    match cli_version():
+        case Ok(version):
+            echo(f"claude CLI: {version}")
+        case Err(launch_error):
+            echo(f"warning: {launch_error} — `rigorloop run` will refuse to start")
     return _EXIT_OK
 
 
@@ -925,65 +1170,87 @@ def _cmd_report(project_dir: Path, run_id: str, echo: Callable[[str], None]) -> 
     if not results_path.is_file() or not state_path.is_file():
         echo(f"error: run {run_id} has no finalized results under {run_path}")
         return _EXIT_ERROR
-    results = io_actions.read_json(results_path)
-    stored_state = io_actions.read_json(state_path)
-    manifest = io_actions.read_json(manifest_path) if manifest_path.is_file() else {}
-    if not isinstance(results, dict) or not isinstance(stored_state, dict):
+    try:
+        results = io_actions.read_json(results_path)
+        stored_state = io_actions.read_json(state_path)
+        manifest = io_actions.read_json(manifest_path) if manifest_path.is_file() else {}
+        if not isinstance(results, dict) or not isinstance(stored_state, dict):
+            raise ValueError("not JSON objects")
+        winner_raw = results["winner"]
+        stop_raw = results["stop_reason"]
+        test_raw = results["test_score"]
+        if not (
+            isinstance(winner_raw, dict)
+            and isinstance(stop_raw, dict)
+            and isinstance(test_raw, dict)
+        ):
+            raise ValueError("result fields are not JSON objects")
+        winner = io_actions.validated_from_json(winner_raw)
+        stop_reason = io_actions.stop_reason_from_json(stop_raw)
+        test_score = io_actions.score_from_json(test_raw)
+        state = io_actions.state_from_json(stored_state)
+    except (OSError, ValueError, KeyError, TypeError):
         echo("error: persisted artifacts are corrupt")
         return _EXIT_ERROR
-    winner_raw = results["winner"]
-    stop_raw = results["stop_reason"]
-    test_raw = results["test_score"]
-    if not (
-        isinstance(winner_raw, dict) and isinstance(stop_raw, dict) and isinstance(test_raw, dict)
-    ):
-        echo("error: persisted artifacts are corrupt")
-        return _EXIT_ERROR
-    winner = io_actions.validated_from_json(winner_raw)
     manifest_inner = manifest.get("manifest") if isinstance(manifest, dict) else None
     eval_model = (
         str(manifest_inner.get("eval_model", "unknown"))
         if isinstance(manifest_inner, dict)
         else "unknown"
     )
-    cli_version = (
-        str(manifest_inner.get("cli_version", "unknown"))
-        if isinstance(manifest_inner, dict)
-        else "unknown"
-    )
+    # Runs from before cumulative accounting kept the call count only here.
     calls_raw = results.get("agent_calls_made", 0)
+    if isinstance(calls_raw, int) and calls_raw > state.agent_calls_made:
+        state = replace(state, agent_calls_made=calls_raw)
     report = report_calcs.render_report(
         run_id=run_id,
         kind=winner.kind,
         eval_model=eval_model,
-        cli_version=cli_version,
-        stop_reason=io_actions.stop_reason_from_json(stop_raw),
+        cli_version=_cli_versions_text(run_path),
+        stop_reason=stop_reason,
         winner=winner,
-        test_score=io_actions.score_from_json(test_raw),
-        state=io_actions.state_from_json(stored_state),
-        agent_calls_made=int(calls_raw) if isinstance(calls_raw, int) else 0,
+        test_score=test_score,
+        state=state,
     )
     io_actions.write_text(run_path / "final" / "report.md", report)
     echo(report)
     return _EXIT_OK
 
 
-def _real_cli_version(claude_cmd: str) -> str:
+def _real_cli_version(claude_cmd: str) -> Result[str, str]:
+    """Preflight: the CLI must launch before a run spends anything."""
     try:
-        proc = subprocess.run([claude_cmd, "--version"], capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return "unknown"
-    return proc.stdout.strip() or "unknown"
+        proc = subprocess.run(
+            [claude_cmd, "--version"], capture_output=True, text=True, errors="replace", timeout=30
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return Err(
+            f"could not run `{claude_cmd} --version` ({exc}); install the claude CLI or "
+            "point RIGORLOOP_CLAUDE_CMD at it"
+        )
+    if proc.returncode != 0:
+        stderr = proc.stderr.strip()[:200]
+        return Err(
+            f"`{claude_cmd} --version` exited {proc.returncode}" + (f": {stderr}" if stderr else "")
+        )
+    return Ok(proc.stdout.strip() or "unknown")
+
+
+def _new_run_id() -> str:
+    """Timestamp for humans, random suffix so concurrent or same-second runs
+    can never share (and overwrite) a run directory."""
+    return f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
 
 
 def _real_deps(claude_cmd: str) -> ShellDeps:
-    runner, calls_made = agent_calls.make_runner(claude_cmd)
+    handle = agent_calls.make_runner(claude_cmd)
     return ShellDeps(
-        agent_runner=runner,
-        calls_made=calls_made,
+        agent_runner=handle.run,
+        calls_made=handle.calls_made,
+        spend_usd=handle.spend_usd,
         script_runner=io_actions.run_script,
         custom_check_runner=io_actions.run_custom_check,
-        make_run_id=lambda: time.strftime("%Y%m%d-%H%M%S"),
+        make_run_id=_new_run_id,
         cli_version=lambda: _real_cli_version(claude_cmd),
         echo=print,
     )
@@ -1018,7 +1285,9 @@ def main(argv: list[str] | None = None) -> int:
         case "init":
             return _cmd_init(project_dir, print)
         case "check":
-            return _cmd_check(project_dir, args.config, print)
+            return _cmd_check(
+                project_dir, args.config, print, lambda: _real_cli_version(claude_cmd)
+            )
         case "run":
             project = _load_project(project_dir, args.config, print)
             if project is None:
@@ -1058,11 +1327,16 @@ val_every   = 3
 max_peeks   = 10
 cohort_size = 2
 patience    = 2
-target_pass_rate = 0.95
+# Optional early stop once the champion's 95% LOWER bound on validation clears
+# this target. A perfect score's lower bound is n/(n + 3.84), so a target of
+# 0.95 needs >= 73 validation examples; `rigorloop check` warns when a target
+# is unreachable for your split.
+# target_pass_rate = 0.9
 
 [agents]
-model      = "claude-sonnet-5"
+model      = "claude-sonnet-5-5"
 timeout_s  = 300
+# max_cost_usd = 20.0                # stop between loops once the CLI-reported spend reaches this
 
 [[checks]]
 type = "json_equality"
@@ -1116,16 +1390,19 @@ def _toy_examples_jsonl() -> str:
         "{name} lives in {city}. Reach them at {email}.",
         "Contact card — {name} <{email}> based in {city}",
     )
+    # Every person in every template: 72 examples, so the validation split
+    # (~14) is large enough for the progress rule to register real gains.
     lines = [
         json.dumps(
             {
-                "input": templates[i % len(templates)].format(name=name, email=email, city=city),
+                "input": template.format(name=name, email=email, city=city),
                 "expected_output": json.dumps(
                     {"name": name, "email": email, "city": city}, sort_keys=True
                 ),
             },
             sort_keys=True,
         )
-        for i, (name, email, city) in enumerate(people)
+        for template in templates
+        for name, email, city in people
     ]
     return "\n".join(lines) + "\n"

@@ -23,6 +23,7 @@ from rigorloop.core.types import (
     SkillSolution,
     Some,
     TomlSyntax,
+    UnknownKey,
 )
 
 pytestmark = pytest.mark.unit
@@ -59,9 +60,60 @@ def test_minimal_config_gets_documented_defaults() -> None:
     assert config.validation.patience == 2
     assert config.validation.cohort_size == 2
     assert config.validation.target_pass_rate == Nothing()
-    assert config.agents.model == config_calcs.DEFAULT_MODEL
+    assert config.validation.improvement_probability == 0.9
+    assert config.loop.eval_concurrency == 4
+    assert config.agents.model == config_calcs.DEFAULT_MODEL == "claude-sonnet-5-5"
     assert config.agents.timeout_s == 300.0
+    assert config.agents.max_cost_usd == Nothing()
+    assert config.agents.extra_args == ()
     assert config.checks == (ExactMatch(),)
+
+
+def test_new_knobs_parse() -> None:
+    text = MINIMAL + (
+        "\n[loop]\neval_concurrency = 8\n"
+        "\n[validation]\nimprovement_probability = 0.95\n"
+        '\n[agents]\nmax_cost_usd = 12.5\nextra_args = ["--bare", "--verbose"]\n'
+    )
+    result = config_calcs.parse_config(text)
+    assert isinstance(result, Ok)
+    assert result.value.loop.eval_concurrency == 8
+    assert result.value.validation.improvement_probability == 0.95
+    assert result.value.agents.max_cost_usd == Some(12.5)
+    assert result.value.agents.extra_args == ("--bare", "--verbose")
+
+
+@pytest.mark.parametrize(
+    ("snippet", "key", "suggestion"),
+    [
+        ("[validation]\nmax_peek = 3", "validation.max_peek", "validation.max_peeks"),
+        ("[loop]\nmax_loop = 3", "loop.max_loop", "loop.max_loops"),
+        ("[agent]\nmodel = 'm'", "agent", "agents"),
+        ("[agents]\nfavourite_colour = 'blue'", "agents.favourite_colour", None),
+    ],
+)
+def test_unknown_keys_are_rejected_with_suggestions(
+    snippet: str, key: str, suggestion: str | None
+) -> None:
+    """Regression: a typo used to fall back to the default without a word."""
+    result = config_calcs.parse_config(MINIMAL + "\n" + snippet)
+    assert isinstance(result, Err)
+    expected = Some(suggestion) if suggestion is not None else Nothing()
+    assert result.error == UnknownKey(key, expected)
+
+
+def test_unknown_keys_inside_a_check_are_rejected() -> None:
+    text = MINIMAL.replace('type = "exact_match"', 'type = "regex_match"\npatern = "x"')
+    result = config_calcs.parse_config(text)
+    assert isinstance(result, Err)
+    assert result.error == UnknownKey("checks[0].patern", Some("checks[0].pattern"))
+
+
+def test_a_section_must_be_a_table() -> None:
+    result = config_calcs.parse_config("loop = 3\n" + MINIMAL)
+    assert isinstance(result, Err)
+    assert isinstance(result.error, InvalidValue)
+    assert result.error.key == "loop"
 
 
 def test_full_config_parses_every_check_type() -> None:
@@ -205,6 +257,14 @@ def test_judge_requires_rubric_and_valid_threshold() -> None:
         "[agents]\nmodel = 3",
         "[agents]\ntimeout_s = 'x'",
         "[agents]\ntimeout_s = -1",
+        "[split]\nseed = -1",
+        "[loop]\neval_concurrency = 0",
+        "[validation]\nimprovement_probability = 0.5",
+        "[validation]\nimprovement_probability = 1.0",
+        "[agents]\nmax_cost_usd = 0",
+        "[agents]\nmax_cost_usd = 'lots'",
+        "[agents]\nextra_args = '--bare'",
+        "[agents]\nextra_args = [1, 2]",
     ],
 )
 def test_every_section_rejects_bad_values(snippet: str) -> None:
@@ -233,6 +293,10 @@ def test_every_section_rejects_bad_values(snippet: str) -> None:
         'type = "llm_judge"\nrubric = "r"\nn_samples = "x"',
         'type = "llm_judge"\nrubric = "r"\npass_threshold = "x"',
         'type = "regex_match"\npattern = 3',
+        'type = "regex_match"\npattern = "(unclosed"',
+        'type = "numeric_tolerance"\natol = -0.1',
+        'type = "numeric_tolerance"\nrtol = -1',
+        'type = "no_such_check"',
     ],
 )
 def test_every_check_type_rejects_bad_values(check_table: str) -> None:

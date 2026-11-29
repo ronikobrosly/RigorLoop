@@ -1,14 +1,18 @@
 """Pure scoring logic: check evaluation, aggregation, and the statistics that
-make the loop rigorous (Wilson intervals, bootstrap CIs, McNemar tests)."""
+make the loop rigorous (Wilson intervals, exact McNemar tests, and a paired
+Bayesian sign test for "credible improvement")."""
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
-import random
 import re
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 from rigorloop.core.types import (
+    NOTHING,
     CandidateScore,
     Check,
     CheckOutcome,
@@ -25,8 +29,10 @@ from rigorloop.core.types import (
     NamedOutcome,
     NormalizedMatch,
     NumericTolerance,
+    Option,
     Passed,
     RegexMatch,
+    Some,
 )
 
 Z_95 = 1.959963984540054
@@ -77,6 +83,28 @@ def _truncate(text: str, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+@dataclass(frozen=True, slots=True)
+class _JsonNumber:
+    """Wraps every parsed JSON number so it can never compare equal to a JSON
+    boolean (Python's True == 1 would otherwise make `true` match `1`).
+    Decimal keeps 1 == 1.0 == 1e0 while avoiding float rounding."""
+
+    value: Decimal
+
+
+def _json_number(literal: str) -> _JsonNumber:
+    # Decimal parses every literal json hands to parse_int/parse_float/
+    # parse_constant (including NaN and +/-Infinity), so this is total.
+    return _JsonNumber(Decimal(literal))
+
+
+def _load_json_strict(text: str) -> object:
+    """json.loads with type-faithful numbers; raises like json.loads."""
+    return json.loads(
+        text, parse_int=_json_number, parse_float=_json_number, parse_constant=_json_number
+    )
+
+
 def evaluate_deterministic_check(
     check: DeterministicCheck, expected: str, actual: str
 ) -> CheckOutcome:
@@ -97,13 +125,14 @@ def evaluate_deterministic_check(
                 )
             )
         case JsonEquality():
+            # json.loads is a pure parse; its exceptions become outcomes here.
             try:
-                expected_obj = json.loads(expected)
-            except json.JSONDecodeError as exc:
+                expected_obj = _load_json_strict(expected)
+            except (json.JSONDecodeError, InvalidOperation) as exc:
                 return Errored(f"expected output is not valid JSON: {exc}")
             try:
-                actual_obj = json.loads(actual)
-            except json.JSONDecodeError as exc:
+                actual_obj = _load_json_strict(actual)
+            except (json.JSONDecodeError, InvalidOperation) as exc:
                 return Failed(f"output is not valid JSON: {exc}")
             return Passed() if actual_obj == expected_obj else Failed("JSON values differ")
         case RegexMatch():
@@ -133,16 +162,25 @@ def evaluate_deterministic_check(
 
 
 def judge_outcome(check: LlmJudge, verdicts: tuple[JudgeVerdict, ...], errors: int) -> CheckOutcome:
-    """Aggregate n judge samples into one outcome (majority vote against the
-    configured threshold). `errors` counts judge calls that failed outright."""
+    """Aggregate n judge samples into one outcome (vote against the configured
+    threshold). `errors` counts judge calls that failed outright; they stay in
+    the denominator, so a flaky judge can never turn one lucky vote into a
+    pass. When the failed calls alone decide the vote, the outcome is Errored
+    (undetermined), not Failed."""
+    total = len(verdicts) + errors
     if not verdicts:
         return Errored(f"all {errors} judge calls failed")
-    pass_fraction = sum(1 for v in verdicts if v.passed) / len(verdicts)
-    if pass_fraction >= check.pass_threshold:
+    passes = sum(1 for v in verdicts if v.passed)
+    if passes / total >= check.pass_threshold:
         return Passed()
+    if (passes + errors) / total >= check.pass_threshold:
+        return Errored(
+            f"{errors} of {total} judge calls failed; the verdict is undetermined "
+            f"({passes} pass vote(s), threshold {check.pass_threshold:.2f})"
+        )
     failing = [v.reason for v in verdicts if not v.passed]
     return Failed(
-        f"judge pass fraction {pass_fraction:.2f} < {check.pass_threshold:.2f}: "
+        f"judge pass fraction {passes / total:.2f} < {check.pass_threshold:.2f}: "
         + _truncate("; ".join(failing))
     )
 
@@ -163,19 +201,13 @@ def wilson_interval(passes: int, n: int, z: float = Z_95) -> tuple[float, float]
     return (max(0.0, center - margin), min(1.0, center + margin))
 
 
-def bootstrap_ci(
-    values: tuple[float, ...], seed: int, n_resamples: int = 2000, alpha: float = 0.05
-) -> tuple[float, float]:
-    """Percentile bootstrap CI for a mean. Resample indices derive from the
-    injected seed, so results are reproducible."""
-    if not values:
-        return (0.0, 0.0)
-    rng = random.Random(seed)  # pure function of the seed parameter
-    n = len(values)
-    means = sorted(sum(values[rng.randrange(n)] for _ in range(n)) / n for _ in range(n_resamples))
-    lo_index = int((alpha / 2) * n_resamples)
-    hi_index = min(n_resamples - 1, int((1 - alpha / 2) * n_resamples))
-    return (means[lo_index], means[hi_index])
+def min_examples_for_target(target: float, z: float = Z_95) -> Option[int]:
+    """Smallest set size on which even a PERFECT score's Wilson lower bound
+    reaches `target` (n/(n+z^2) >= target). Nothing when no size suffices."""
+    if target >= 1.0:
+        return NOTHING
+    estimate = math.ceil(z * z * target / (1.0 - target))
+    return Some(next(n for n in (estimate, estimate + 1) if wilson_interval(n, n, z)[0] >= target))
 
 
 def mcnemar_p(vector_a: tuple[bool, ...], vector_b: tuple[bool, ...]) -> float:
@@ -203,6 +235,61 @@ def significantly_better(
     """True iff the challenger beats the incumbent beyond the paired noise band."""
     challenger_wins = sum(challenger) > sum(incumbent)
     return challenger_wins and mcnemar_p(challenger, incumbent) < alpha
+
+
+def improvement_probability(challenger: tuple[bool, ...], incumbent: tuple[bool, ...]) -> float:
+    """Posterior probability that the challenger truly beats the incumbent,
+    from a paired Bayesian sign test on the discordant examples.
+
+    With b = challenger-only passes and c = incumbent-only passes, and a
+    uniform prior on q = P(challenger wins | discordant), the posterior is
+    Beta(b+1, c+1) and P(q > 1/2) = P(Bin(b+c+1, 1/2) <= b), computed exactly.
+    Unlike a p < 0.05 test, this registers moderate evidence on the small
+    validation sets this tool typically sees (3 one-sided wins -> 0.94).
+    Misaligned or empty vectors are uninformative (0.5)."""
+    if len(challenger) != len(incumbent) or not challenger:
+        return 0.5
+    b = sum(1 for x, y in zip(challenger, incumbent, strict=True) if x and not y)
+    c = sum(1 for x, y in zip(challenger, incumbent, strict=True) if y and not x)
+    trials = b + c + 1
+    return sum(math.comb(trials, i) for i in range(b + 1)) / (1 << trials)
+
+
+def credibly_better(
+    challenger: tuple[bool, ...], incumbent: tuple[bool, ...], threshold: float
+) -> bool:
+    """True iff the posterior probability of improvement clears `threshold`."""
+    return improvement_probability(challenger, incumbent) >= threshold
+
+
+def min_credible_wins(n: int, threshold: float) -> Option[int]:
+    """The fewest one-sided paired wins (with no losses) that count as a
+    credible improvement on a set of n examples; Nothing if even a sweep of
+    all n examples would not."""
+    return next(
+        (
+            Some(wins)
+            for wins in range(n + 1)
+            if credibly_better((True,) * wins, (False,) * wins, threshold)
+        ),
+        NOTHING,
+    )
+
+
+def streak_cutoff(failures: tuple[bool, ...], max_consecutive: int) -> Option[int]:
+    """How many leading results a sequential evaluation would have produced
+    before short-circuiting: Some(k) when the k-th result completes a run of
+    `max_consecutive` consecutive failures, Nothing if no such run occurs.
+
+    Lets the shell evaluate examples in parallel chunks yet keep exactly the
+    results (and abort point) the sequential protocol defines."""
+    streaks = itertools.accumulate(
+        failures, lambda run, failed: run + 1 if failed else 0, initial=0
+    )
+    return next(
+        (Some(i) for i, run in enumerate(streaks) if i > 0 and run >= max_consecutive),
+        NOTHING,
+    )
 
 
 # --------------------------------------------------------------------------

@@ -12,13 +12,21 @@ import json
 import random
 import re
 
-from rigorloop.core.scoring_calcs import example_passed, significantly_better
+from rigorloop.core.scoring_calcs import (
+    credibly_better,
+    example_passed,
+    min_credible_wins,
+    min_examples_for_target,
+    significantly_better,
+    wilson_interval,
+)
 from rigorloop.core.types import (
     NOTHING,
     BudgetExhausted,
     CandidateScore,
     ChampionArtifact,
     ContinueDecision,
+    DecisionRuleWarning,
     DevExample,
     Directive,
     DirectiveSpec,
@@ -38,6 +46,7 @@ from rigorloop.core.types import (
     RunConfig,
     RunState,
     Some,
+    SpendCapReached,
     StopReason,
     StopRequested,
     StrategyContext,
@@ -158,6 +167,12 @@ def parse_strategy_reply(text: str) -> Result[StrategyDecision, MalformedReply]:
     )
 
 
+# The block closes at the LAST line that is a bare ``` fence, so solution
+# content may itself contain fenced code blocks, and trailing prose after the
+# closing fence (a common habit) is tolerated rather than burning a retry.
+_SOLUTION_BLOCK = re.compile(r"```solution[^\n]*\n(.*)\n[ \t]*```[ \t]*(?:\n.*)?\Z", re.DOTALL)
+
+
 def parse_executor_reply(text: str) -> Result[str, MalformedReply]:
     """The output contract: exactly one fenced block tagged `solution`."""
     markers = text.count("```solution")
@@ -165,11 +180,9 @@ def parse_executor_reply(text: str) -> Result[str, MalformedReply]:
         return Err(MalformedReply("no ```solution fenced block found"))
     if markers > 1:
         return Err(MalformedReply(f"expected exactly one ```solution block, found {markers}"))
-    # The block must close with the LAST fence in the reply, so solution
-    # content may itself contain fenced code blocks.
-    match = re.search(r"```solution[^\n]*\n(.*)\n```\s*\Z", text, re.DOTALL)
+    match = _SOLUTION_BLOCK.search(text)
     if match is None:
-        return Err(MalformedReply("```solution block is not terminated at the end of the reply"))
+        return Err(MalformedReply("```solution block has no closing ``` fence line"))
     content = match.group(1)
     if not content.strip():
         return Err(MalformedReply("```solution block is empty"))
@@ -392,26 +405,32 @@ def should_validate(
 
 
 def select_val_champion(
-    incumbent: Option[ValidatedCandidate], challenger: ValidatedCandidate
+    incumbent: Option[ValidatedCandidate], challenger: ValidatedCandidate, threshold: float
 ) -> tuple[ValidatedCandidate, bool]:
     """Noise-aware selection on validation evidence only: (winner, improvement).
 
-    A challenger counts as an improvement (for the plateau rule) only beyond
-    the paired-test noise band; within the band a higher raw validation rate
-    takes the title without counting as improvement. Dev scores never break
-    the tie — dev is the metric under direct selection pressure, and letting
-    it decide here would let an overfit dev leader displace a better
-    generalizer."""
+    A challenger counts as an improvement (for the plateau rule) only when the
+    paired posterior probability that it truly beats the champion reaches
+    `threshold` (validation.improvement_probability). Below that, a higher raw
+    validation rate takes the title without counting as progress. Dev scores
+    never break the tie — dev is the metric under direct selection pressure,
+    and letting it decide here would let an overfit dev leader displace a
+    better generalizer.
+
+    The posterior rule replaces an exact McNemar p < 0.05 gate, which needs
+    six or more one-sided wins and so on a 20-example validation set refused to
+    register even a 60% -> 85% jump; with it the plateau rule ended runs that
+    were still improving."""
     match incumbent:
         case Nothing():
             return challenger, True
         case Some(current):
-            if significantly_better(
-                challenger.val_score.pass_vector, current.val_score.pass_vector, ALPHA
+            if credibly_better(
+                challenger.val_score.pass_vector, current.val_score.pass_vector, threshold
             ):
                 return challenger, True
-            if significantly_better(
-                current.val_score.pass_vector, challenger.val_score.pass_vector, ALPHA
+            if credibly_better(
+                current.val_score.pass_vector, challenger.val_score.pass_vector, threshold
             ):
                 return current, False
             tie_break = challenger.val_score.pass_rate > current.val_score.pass_rate
@@ -428,6 +447,11 @@ def stopping_decision(state: RunState, config: RunConfig) -> Option[StopReason]:
     unresponsiveness are handled where they arise; this covers the rest."""
     if state.consecutive_fallbacks >= MAX_FALLBACKS:
         return Some(StrategyUnresponsive(state.consecutive_fallbacks))
+    match config.agents.max_cost_usd:
+        case Some(cap) if state.spend_usd >= cap:
+            return Some(SpendCapReached(cap, state.spend_usd))
+        case Some(_) | Nothing():
+            pass
     match config.validation.target_pass_rate, state.val_champion:
         case Some(target), Some(champion):
             # Gate on the lower confidence bound, not the point estimate: a
@@ -451,6 +475,56 @@ def stopping_decision(state: RunState, config: RunConfig) -> Option[StopReason]:
     if state.loops_completed >= config.loop.max_loops:
         return Some(BudgetExhausted(config.loop.max_loops))
     return NOTHING
+
+
+def decision_rule_warnings(n_val: int, config: RunConfig) -> tuple[DecisionRuleWarning, ...]:
+    """Flag decision rules the validation set is too small to exercise: a
+    progress rule that needs an implausibly large jump (so the plateau rule
+    fires on noise), and a target the Wilson lower bound can never clear."""
+    threshold = config.validation.improvement_probability
+    progress: tuple[DecisionRuleWarning, ...]
+    match min_credible_wins(n_val, threshold):
+        case Nothing():
+            progress = (
+                DecisionRuleWarning(
+                    f"validation set of {n_val} examples can never register an improvement "
+                    f"at improvement_probability {threshold:g}; the plateau rule will stop "
+                    f"the run after {config.validation.patience} checkpoint loop(s) "
+                    "regardless of progress. Add validation examples."
+                ),
+            )
+        case Some(wins) if wins / n_val > 0.25:
+            progress = (
+                DecisionRuleWarning(
+                    f"on {n_val} validation examples a challenger needs at least {wins} more "
+                    f"passes than the champion with no regressions (+{wins / n_val:.0%}) to "
+                    "count as progress; smaller real gains will look like a plateau"
+                ),
+            )
+        case Some(_):
+            progress = ()
+
+    target_warning: tuple[DecisionRuleWarning, ...] = ()
+    match config.validation.target_pass_rate:
+        case Some(target):
+            perfect_low = wilson_interval(n_val, n_val)[0]
+            if perfect_low < target:
+                needed = min_examples_for_target(target)
+                need_text = (
+                    f"; at least {needed.value} validation examples are needed"
+                    if isinstance(needed, Some)
+                    else ""
+                )
+                target_warning = (
+                    DecisionRuleWarning(
+                        f"target_pass_rate {target:g} is unreachable: even a perfect score on "
+                        f"{n_val} validation examples has a 95% lower bound of "
+                        f"{perfect_low:.1%}{need_text}"
+                    ),
+                )
+        case Nothing():
+            pass
+    return (*progress, *target_warning)
 
 
 # --------------------------------------------------------------------------

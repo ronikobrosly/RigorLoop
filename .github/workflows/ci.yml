@@ -28,6 +28,12 @@ jobs:
       - run: uv run ruff format --check .
 
   typecheck:
+    # mypy's verdict depends on the Python version (e.g. dataclass __replace__
+    # on 3.13+ changes generic variance), so check every supported version.
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,10 +41,10 @@ jobs:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python }}
           enable-cache: true
       - run: uv sync --locked
-      - run: uv run mypy
+      - run: uv run mypy --python-version ${{ matrix.python }}
 
   test:
     strategy:

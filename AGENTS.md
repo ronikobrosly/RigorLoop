@@ -71,16 +71,16 @@ RigorLoop/
 │       │   ├── __init__.py
 │       │   ├── types.py          # domain model: algebraic data types (products + sums)
 │       │   ├── config_calcs.py   # parse rigorloop.toml → typed RunConfig
-│       │   ├── dataset_calcs.py  # parse examples, dedup, split, manifests, power warnings
+│       │   ├── dataset_calcs.py  # parse, dedup, split, manifests, resume checks, power
 │       │   ├── prompt_calcs.py   # prompt builders (agent-context vs. evaluation channels)
-│       │   ├── scoring_calcs.py  # checks, aggregation, Wilson/bootstrap CIs, McNemar
-│       │   ├── strategy_calcs.py # validation cohorts/cadence, stopping rules, champion selection
+│       │   ├── scoring_calcs.py  # checks, aggregation, Wilson CIs, McNemar, posterior
+│       │   ├── strategy_calcs.py # cohorts/cadence, stopping rules, champion selection
 │       │   └── report_calcs.py   # render report, check summary, budget estimate
 │       └── shell/                # IMPERATIVE SHELL — effects at the edges
 │           ├── __init__.py
 │           ├── cli.py            # argparse entry point + orchestration driver
-│           ├── agent_calls.py    # claude CLI subprocess wrapper, retries, concurrency
-│           └── io_actions.py     # run dir, artifact persist/reload, sandboxed exec
+│           ├── agent_calls.py    # claude CLI subprocess wrapper, retries, cost, concurrency
+│           └── io_actions.py     # run dir, atomic persist/reload, isolated script exec
 │
 ├── tests/                        # one test module per source module + leakage/e2e
 │   ├── __init__.py
@@ -95,7 +95,7 @@ RigorLoop/
 │   ├── test_io_actions.py
 │   ├── test_cli.py
 │   ├── test_leakage.py           # asserts split types prevent holdout leakage
-│   └── test_e2e.py               # full runs against fake agents
+│   └── test_e2e.py               # full runs against fake agents (+ real script runner)
 │
 ├── examples/
 │   └── contact-cards/            # toy project; exactly what `rigorloop init` scaffolds
@@ -105,6 +105,8 @@ RigorLoop/
 │
 ├── scripts/
 │   └── live-smoke.sh             # live smoke test against the real claude CLI
+│
+├── stale_markdowns/              # archived design/packaging plans (history, not a spec)
 │
 ├── .github/                      # CI/release workflows, issue/PR templates, dependabot
 │   ├── workflows/

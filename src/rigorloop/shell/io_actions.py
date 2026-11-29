@@ -1,14 +1,23 @@
 """Shell I/O: the run directory, artifact persistence and reload for resume,
-and sandboxed execution of candidate scripts and custom checks.
+and isolated execution of candidate scripts and custom checks.
 
 The JSON (de)serialization helpers here are pure data conversions; the
-functions that touch the filesystem or subprocesses are the effects."""
+functions that touch the filesystem or subprocesses are the effects. Decoders
+raise ValueError/KeyError/TypeError on malformed data; callers report the
+artifact as corrupt."""
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from rigorloop.core.types import (
@@ -22,6 +31,7 @@ from rigorloop.core.types import (
     Directive,
     Errored,
     Example,
+    ExampleDigest,
     ExecutionFailed,
     ExecutionOk,
     ExecutionResult,
@@ -39,7 +49,9 @@ from rigorloop.core.types import (
     SkillSolution,
     SolutionKind,
     Some,
+    SpendCapReached,
     SplitManifest,
+    SplitRatios,
     StopReason,
     StrategyLogEntry,
     StrategyRequestedStop,
@@ -51,8 +63,9 @@ from rigorloop.core.types import (
 )
 
 SCRIPT_TIMEOUT_S = 60.0
-OUTPUT_CAP_CHARS = 262_144
+OUTPUT_CAP_BYTES = 262_144
 _STDERR_PREVIEW = 300
+_POLL_S = 0.02
 
 
 # --------------------------------------------------------------------------
@@ -61,8 +74,12 @@ _STDERR_PREVIEW = 300
 
 
 def write_text(path: Path, text: str) -> None:
+    """Atomic replace: a crash mid-write leaves the previous file intact, so
+    state.json and friends are never half-written on resume."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def write_json(path: Path, data: JsonValue) -> None:
@@ -131,12 +148,14 @@ def kind_to_name(kind: SolutionKind) -> str:
 
 def kind_from_name(name: str) -> SolutionKind:
     match name:
+        case "script":
+            return ScriptSolution()
         case "skill":
             return SkillSolution()
         case "guidance":
             return GuidanceSolution()
-        case _:
-            return ScriptSolution()
+        case other:
+            raise ValueError(f"unknown solution kind {other!r}")
 
 
 def example_to_json(example: Example) -> dict[str, JsonValue]:
@@ -168,6 +187,29 @@ def manifest_to_json(manifest: SplitManifest) -> dict[str, JsonValue]:
         "eval_model": manifest.eval_model,
         "cli_version": manifest.cli_version,
     }
+
+
+def manifest_from_json(data: dict[str, JsonValue]) -> SplitManifest:
+    def digests(split: str) -> tuple[ExampleDigest, ...]:
+        raw = data[split]
+        if not isinstance(raw, list):
+            raise ValueError(f"manifest {split} is not a list")
+        return tuple(
+            ExampleDigest(str(d["id"]), str(d["hash"])) for d in raw if isinstance(d, dict)
+        )
+
+    ratios = data["ratios"]
+    if not isinstance(ratios, list) or len(ratios) != 3:
+        raise ValueError("manifest ratios must be a list of three numbers")
+    return SplitManifest(
+        seed=int(str(data["seed"])),
+        ratios=SplitRatios(float(str(ratios[0])), float(str(ratios[1])), float(str(ratios[2]))),
+        dev=digests("dev"),
+        val=digests("val"),
+        test=digests("test"),
+        eval_model=str(data["eval_model"]),
+        cli_version=str(data["cli_version"]),
+    )
 
 
 def score_to_json(score: CandidateScore) -> dict[str, JsonValue]:
@@ -415,6 +457,8 @@ def state_to_json(state: RunState) -> dict[str, JsonValue]:
         "peeks_used": state.peeks_used,
         "last_peek_loop": last_peek,
         "consecutive_fallbacks": state.consecutive_fallbacks,
+        "agent_calls_made": state.agent_calls_made,
+        "spend_usd": state.spend_usd,
     }
 
 
@@ -447,6 +491,9 @@ def state_from_json(data: dict[str, JsonValue]) -> RunState:
         peeks_used=int(str(data["peeks_used"])),
         last_peek_loop=Some(int(raw_peek)) if isinstance(raw_peek, int) else NOTHING,
         consecutive_fallbacks=int(str(data["consecutive_fallbacks"])),
+        # Absent in state persisted before cumulative accounting existed.
+        agent_calls_made=int(str(data.get("agent_calls_made", 0))),
+        spend_usd=float(str(data.get("spend_usd", 0.0))),
     )
 
 
@@ -462,10 +509,14 @@ def stop_reason_to_json(reason: StopReason) -> dict[str, JsonValue]:
             return {"type": "strategy_requested_stop", "reason": why}
         case StrategyUnresponsive(fallbacks):
             return {"type": "strategy_unresponsive", "fallbacks": fallbacks}
+        case SpendCapReached(cap_usd, spent_usd):
+            return {"type": "spend_cap_reached", "cap_usd": cap_usd, "spent_usd": spent_usd}
 
 
 def stop_reason_from_json(data: dict[str, JsonValue]) -> StopReason:
     match data.get("type"):
+        case "budget_exhausted":
+            return BudgetExhausted(int(str(data["max_loops"])))
         case "validation_plateau":
             return ValidationPlateau(int(str(data["checkpoints"])))
         case "target_reached":
@@ -474,46 +525,155 @@ def stop_reason_from_json(data: dict[str, JsonValue]) -> StopReason:
             return StrategyRequestedStop(str(data["reason"]))
         case "strategy_unresponsive":
             return StrategyUnresponsive(int(str(data["fallbacks"])))
-        case _:
-            return BudgetExhausted(int(str(data.get("max_loops", 0))))
+        case "spend_cap_reached":
+            return SpendCapReached(float(str(data["cap_usd"])), float(str(data["spent_usd"])))
+        case other:
+            raise ValueError(f"unknown stop reason type {other!r}")
 
 
 # --------------------------------------------------------------------------
-# Sandboxed execution of untrusted generated code.
-# NOT a security boundary (documented): mitigations are a hard timeout, an
-# output cap, no stdin inheritance, and a scratch working directory.
+# Isolated execution of untrusted generated code.
+# NOT a security boundary (see SECURITY.md). Mitigations: the script runs from
+# a fresh empty temp directory (never next to the run's split files), with
+# Python's isolated mode, a minimal environment, a hard timeout that kills the
+# whole process group, and a byte cap on output enforced while it runs.
 # --------------------------------------------------------------------------
 
 
-def run_script(request: RunScriptRequest, scratch_dir: Path) -> ExecutionResult:
-    scratch_dir.mkdir(parents=True, exist_ok=True)
+def _minimal_env(home: Path) -> dict[str, str]:
+    """Only what a stdlib script needs; nothing that names the project."""
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(home),
+        "TMPDIR": str(home),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "PYTHONIOENCODING": "utf-8",
+    }
+    if os.name == "nt":  # pragma: no cover - CI runs POSIX only
+        env["SYSTEMROOT"] = os.environ.get("SYSTEMROOT", "")
+    return env
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    if os.name == "posix":
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+    else:  # pragma: no cover - CI runs POSIX only
+        proc.kill()
+    proc.wait()
+
+
+@dataclass(frozen=True, slots=True)
+class _Bounded:
+    returncode: int | None  # None: killed (timeout or output cap)
+    stdout: bytes
+    stderr: str
+    timed_out: bool
+    over_cap: bool
+
+
+def _run_bounded(
+    argv: list[str], stdin_bytes: bytes, cwd: Path, env: dict[str, str], timeout_s: float
+) -> _Bounded:
+    """Run with file-backed stdio (no pipe deadlocks, no unbounded buffering),
+    polling so the output cap and the deadline are enforced while running.
+    Raises OSError if the process cannot be launched."""
+    io_dir = Path(tempfile.mkdtemp(prefix="rigorloop-io-"))
     try:
-        proc = subprocess.run(
-            [sys.executable, request.script_path],
-            input=request.stdin_text,
-            capture_output=True,
-            text=True,
-            timeout=request.timeout_s,
-            cwd=scratch_dir,
+        (io_dir / "stdin").write_bytes(stdin_bytes)
+        with (
+            (io_dir / "stdin").open("rb") as stdin,
+            (io_dir / "stdout").open("wb") as stdout,
+            (io_dir / "stderr").open("wb") as stderr,
+        ):
+            proc = subprocess.Popen(
+                argv,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                cwd=cwd,
+                env=env,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + timeout_s
+            timed_out = over_cap = False
+            while proc.poll() is None:
+                if (io_dir / "stdout").stat().st_size > OUTPUT_CAP_BYTES:
+                    over_cap = True
+                elif time.monotonic() >= deadline:
+                    timed_out = True
+                if timed_out or over_cap:
+                    _kill_group(proc)
+                    break
+                time.sleep(_POLL_S)
+            else:
+                # The script exited; reap anything it left running.
+                _kill_group(proc)
+        # Read at most one byte past the cap: a fast writer can overshoot the
+        # file between polls, and that excess must never reach memory.
+        with (io_dir / "stdout").open("rb") as handle:
+            out = handle.read(OUTPUT_CAP_BYTES + 1)
+        with (io_dir / "stderr").open("rb") as handle:
+            err = handle.read(_STDERR_PREVIEW * 4)
+        return _Bounded(
+            returncode=None if (timed_out or over_cap) else proc.returncode,
+            stdout=out,
+            stderr=err.decode("utf-8", errors="replace"),
+            timed_out=timed_out,
+            over_cap=over_cap or len(out) > OUTPUT_CAP_BYTES,
         )
-    except subprocess.TimeoutExpired:
+    finally:
+        shutil.rmtree(io_dir, ignore_errors=True)
+
+
+def run_script(request: RunScriptRequest) -> ExecutionResult:
+    """Run one candidate script on one input, from a copy in a fresh temp dir."""
+    with tempfile.TemporaryDirectory(prefix="rigorloop-exec-") as sandbox:
+        sandbox_dir = Path(sandbox)
+        script = sandbox_dir / "solution.py"
+        try:
+            shutil.copyfile(request.script_path, script)
+            bounded = _run_bounded(
+                [sys.executable, "-I", "-X", "utf8", str(script)],
+                request.stdin_text.encode("utf-8"),
+                sandbox_dir,
+                _minimal_env(sandbox_dir),
+                request.timeout_s,
+            )
+        except OSError as exc:
+            return ExecutionFailed(f"could not run script: {exc}")
+    if bounded.timed_out:
         return ExecutionFailed(f"timed out after {request.timeout_s}s")
-    except OSError as exc:
-        return ExecutionFailed(f"could not run script: {exc}")
-    if proc.returncode != 0:
-        return ExecutionFailed(f"exit {proc.returncode}: {proc.stderr.strip()[:_STDERR_PREVIEW]}")
-    if len(proc.stdout) > OUTPUT_CAP_CHARS:
-        return ExecutionFailed(f"output exceeded {OUTPUT_CAP_CHARS} characters")
+    if bounded.over_cap:
+        return ExecutionFailed(f"output exceeded {OUTPUT_CAP_BYTES} bytes")
+    if bounded.returncode != 0:
+        return ExecutionFailed(
+            f"exit {bounded.returncode}: {bounded.stderr.strip()[:_STDERR_PREVIEW]}"
+        )
+    try:
+        stdout = bounded.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return ExecutionFailed(f"output is not valid UTF-8 (byte {exc.start})")
     # Scripts conventionally end stdout with one newline; the expected outputs
     # are single-line JSONL strings, so exactly one trailing newline is shed.
-    return ExecutionOk(proc.stdout.removesuffix("\n"))
+    return ExecutionOk(stdout.removesuffix("\n"))
 
 
 def run_custom_check(
-    script_path: str, example: Example, actual_output: str, timeout_s: float = SCRIPT_TIMEOUT_S
+    script_path: str,
+    example: Example,
+    actual_output: str,
+    project_dir: Path,
+    timeout_s: float = SCRIPT_TIMEOUT_S,
 ) -> CheckOutcome:
     """User-supplied checker: JSON on stdin, exit 0 = pass, exit 1 = fail
-    (stderr as the reason), anything else = error."""
+    (stderr as the reason), anything else = error. The path resolves against
+    the project directory, which is also the working directory, so a check
+    behaves the same whatever directory `rigorloop` was launched from."""
+    resolved = project_dir / script_path
+    if not resolved.is_file():
+        return Errored(f"custom check script not found: {resolved}")
     payload = json.dumps(
         {
             "input": example.input_text,
@@ -522,21 +682,21 @@ def run_custom_check(
         }
     )
     try:
-        proc = subprocess.run(
-            [sys.executable, script_path],
-            input=payload,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
+        bounded = _run_bounded(
+            [sys.executable, str(resolved)],
+            payload.encode("utf-8"),
+            project_dir,
+            dict(os.environ),  # the user's own checker: trusted, full environment
+            timeout_s,
         )
-    except subprocess.TimeoutExpired:
-        return Errored(f"custom check timed out after {timeout_s}s")
     except OSError as exc:
         return Errored(f"could not run custom check: {exc}")
-    match proc.returncode:
+    if bounded.timed_out:
+        return Errored(f"custom check timed out after {timeout_s}s")
+    match bounded.returncode:
         case 0:
             return Passed()
         case 1:
-            return Failed(proc.stderr.strip()[:_STDERR_PREVIEW] or "custom check failed")
+            return Failed(bounded.stderr.strip()[:_STDERR_PREVIEW] or "custom check failed")
         case code:
-            return Errored(f"custom check exit {code}: {proc.stderr.strip()[:_STDERR_PREVIEW]}")
+            return Errored(f"custom check exit {code}: {bounded.stderr.strip()[:_STDERR_PREVIEW]}")

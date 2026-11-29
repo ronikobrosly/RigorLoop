@@ -19,11 +19,16 @@ val_every   = 3
 max_peeks   = 10
 cohort_size = 2
 patience    = 2
-target_pass_rate = 0.95
+# Optional early stop once the champion's 95% LOWER bound on validation clears
+# this target. A perfect score's lower bound is n/(n + 3.84), so a target of
+# 0.95 needs >= 73 validation examples; `rigorloop check` warns when a target
+# is unreachable for your split.
+# target_pass_rate = 0.9
 
 [agents]
-model      = "claude-sonnet-5"
+model      = "claude-sonnet-5-5"
 timeout_s  = 300
+# max_cost_usd = 20.0                # stop between loops once the CLI-reported spend reaches this
 
 [[checks]]
 type = "json_equality"

@@ -8,7 +8,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -31,6 +31,7 @@ from rigorloop.shell.cli import execute_run
 from tests.conftest import (
     BASE_CONFIG,
     Recorder,
+    is_eval_request,
     loops_completed_in,
     make_project,
     scripted_agent,
@@ -337,17 +338,137 @@ class TestResume:
         assert "(none collected)" not in resumed_prompt
         assert "Failed checks: exact_match" in resumed_prompt
 
-    def test_resume_refuses_dataset_drift(self, tmp_path: Path) -> None:
+    @staticmethod
+    def crash_in_loop_two(tmp_path: Path) -> tuple[Recorder, Path]:
+        calls = {"n": 0}
+
+        def dies_in_loop_two(request: AgentTextRequest) -> Result[str, AgentCallError]:
+            if "You are the strategy agent" in request.user_prompt:
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("simulated crash mid-run")
+            return scripted_agent(request)
+
+        project = make_project(tmp_path)
+        crashing = Recorder(agent_handler=dies_in_loop_two)
+        with pytest.raises(RuntimeError):
+            execute_run(project, tmp_path, crashing.deps(), NOTHING)
+        return crashing, tmp_path / "runs" / "run-test"
+
+    def test_corrupt_manifest_is_reported_as_corrupt(self, tmp_path: Path) -> None:
         project = make_project(tmp_path)
         recorder = Recorder(agent_handler=scripted_agent)
         run_path = tmp_path / "runs" / "run-test"
-
-        # Fabricate an unfinished run whose manifest disagrees with the dataset.
         io_actions.write_json(run_path / "manifest.json", {"manifest": {"seed": 999}})
         io_actions.write_json(run_path / "state.json", io_actions.state_to_json(initial_state()))
-        exit_code = execute_run(project, tmp_path, recorder.deps(), Some("run-test"))
-        assert exit_code == 1
-        assert any("reshuffle" in line for line in recorder.echoes)
+        assert execute_run(project, tmp_path, recorder.deps(), Some("run-test")) == 1
+        assert any("corrupt" in line for line in recorder.echoes)
+
+    def test_resume_refuses_dataset_drift(self, tmp_path: Path) -> None:
+        self.crash_in_loop_two(tmp_path)
+        # The user edits the examples file between the crash and the resume.
+        drifted = make_project(tmp_path, n=31)
+        recorder = Recorder(agent_handler=scripted_agent)
+        assert execute_run(drifted, tmp_path, recorder.deps(), Some("run-test")) == 1
+        assert any("mix examples across" in line for line in recorder.echoes)
+        assert any("refusing to resume" in line for line in recorder.echoes)
+        assert not recorder.agent_requests
+
+    def test_resume_refuses_a_changed_check(self, tmp_path: Path) -> None:
+        self.crash_in_loop_two(tmp_path)
+        changed = make_project(tmp_path, BASE_CONFIG.replace('"exact_match"', '"json_equality"'))
+        recorder = Recorder(agent_handler=scripted_agent)
+        assert execute_run(changed, tmp_path, recorder.deps(), Some("run-test")) == 1
+        assert any("checks" in line and "error:" in line for line in recorder.echoes)
+
+    def test_resume_survives_a_cli_upgrade_and_records_both_versions(self, tmp_path: Path) -> None:
+        """Regression: any claude CLI update used to block resume, with a
+        message blaming the examples file."""
+        _, run_path = self.crash_in_loop_two(tmp_path)
+        project = make_project(tmp_path)
+        healthy = Recorder(agent_handler=scripted_agent)
+        upgraded = replace(healthy.deps(), cli_version=lambda: Ok("claude-stub 0.1"))
+        assert execute_run(project, tmp_path, upgraded, Some("run-test")) == 0
+        assert any("claude CLI version changed" in line for line in healthy.echoes)
+        report = (run_path / "final" / "report.md").read_text()
+        assert "claude CLI claude-stub 0.0, claude-stub 0.1" in report
+        manifest = json.loads((run_path / "manifest.json").read_text())
+        assert manifest["cli_versions_seen"] == ["claude-stub 0.0", "claude-stub 0.1"]
+
+    def test_agent_calls_and_spend_accumulate_across_resume(self, tmp_path: Path) -> None:
+        crashing, run_path = self.crash_in_loop_two(tmp_path)
+        # The call that crashed the process never reached a persisted state;
+        # everything up to the last checkpointed loop did.
+        persisted = json.loads((run_path / "state.json").read_text())["agent_calls_made"]
+        assert persisted == len(crashing.agent_requests) - 1
+        project = make_project(tmp_path)
+        healthy = Recorder(agent_handler=scripted_agent)
+        assert execute_run(project, tmp_path, healthy.deps(), Some("run-test")) == 0
+        state = json.loads((run_path / "state.json").read_text())
+        total = persisted + len(healthy.agent_requests)
+        assert state["agent_calls_made"] == total
+        assert state["spend_usd"] == pytest.approx(0.01 * total)
+        assert f"Agent calls made: {total}" in (run_path / "final" / "report.md").read_text()
+
+    def test_crash_during_finalize_never_retests(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Regression: a crash after the test evaluation but before report.md
+        was written made the resume select and test the winner again."""
+        from rigorloop.core import report_calcs
+
+        project = make_project(tmp_path)
+        first = Recorder(agent_handler=scripted_agent)
+        original_render = report_calcs.render_report
+
+        def exploding_render(**_: object) -> str:
+            raise RuntimeError("simulated crash while rendering the report")
+
+        monkeypatch.setattr(report_calcs, "render_report", exploding_render)
+        with pytest.raises(RuntimeError):
+            execute_run(project, tmp_path, first.deps(), NOTHING)
+        run_path = tmp_path / "runs" / "run-test"
+        assert (run_path / "final" / "winner.json").is_file()
+        assert (run_path / "final" / "test_results.json").is_file()
+        assert not (run_path / "final" / "report.md").exists()
+
+        monkeypatch.setattr(report_calcs, "render_report", original_render)
+        second = Recorder(agent_handler=scripted_agent)
+        assert execute_run(project, tmp_path, second.deps(), Some("run-test")) == 0
+        assert (run_path / "final" / "report.md").is_file()
+        assert not second.agent_requests  # no strategy turn, no re-selection
+
+        test_inputs = {
+            json.loads(line)["input"]
+            for line in (run_path / "splits" / "test.jsonl").read_text().splitlines()
+        }
+        evaluations = Counter(
+            i for i in (*first.script_inputs, *second.script_inputs) if i in test_inputs
+        )
+        assert set(evaluations) == test_inputs
+        assert set(evaluations.values()) == {1}
+
+    def test_runs_from_the_previous_version_still_resume(self, tmp_path: Path) -> None:
+        """A 0.2.x run directory has no task hash, CLI-version list, or
+        cumulative accounting; it must resume with a notice, not an error."""
+        _, run_path = self.crash_in_loop_two(tmp_path)
+        manifest = json.loads((run_path / "manifest.json").read_text())
+        del manifest["task_hash"], manifest["cli_versions_seen"]
+        io_actions.write_json(run_path / "manifest.json", manifest)
+        state = json.loads((run_path / "state.json").read_text())
+        del state["agent_calls_made"], state["spend_usd"]
+        io_actions.write_json(run_path / "state.json", state)
+
+        healthy = Recorder(agent_handler=scripted_agent)
+        assert execute_run(make_project(tmp_path), tmp_path, healthy.deps(), Some("run-test")) == 0
+        assert any("predates task fingerprinting" in line for line in healthy.echoes)
+
+    def test_new_run_refuses_an_existing_run_directory(self, tmp_path: Path) -> None:
+        project = make_project(tmp_path)
+        (tmp_path / "runs" / "run-test").mkdir(parents=True)
+        recorder = Recorder(agent_handler=scripted_agent)
+        assert execute_run(project, tmp_path, recorder.deps(), NOTHING) == 1
+        assert any("already exists" in line for line in recorder.echoes)
 
     def test_resume_of_unknown_or_finalized_run(self, tmp_path: Path, recorder: Recorder) -> None:
         project = make_project(tmp_path)
@@ -366,9 +487,9 @@ class TestSkillKind:
     @staticmethod
     def skill_agent(request: AgentTextRequest) -> Result[str, AgentCallError]:
         prompt = request.user_prompt
-        if isinstance(request.system_prompt, Some):
+        if is_eval_request(request):
             # Evaluation channel: an agent following the skill document.
-            if "UPPERCASE" in request.system_prompt.value:
+            if "UPPERCASE" in request.system_prompt:
                 return Ok(prompt.upper())
             return Ok(prompt.lower())
         if "You are the strategy agent" in prompt:
@@ -419,3 +540,63 @@ class TestJudgeCheck:
         assert results["test_score"]["pass_rate"] == 1.0
         judge_calls = [r for r in recorder.agent_requests if "You are grading" in r.user_prompt]
         assert len(judge_calls) % 3 == 0 and judge_calls
+
+
+class TestRealScriptRunner:
+    """Full runs that execute generated scripts for real (no fake runner)."""
+
+    @staticmethod
+    def agent_returning(script: str) -> Callable[[AgentTextRequest], Result[str, AgentCallError]]:
+        def agent(request: AgentTextRequest) -> Result[str, AgentCallError]:
+            prompt = request.user_prompt
+            if "You are the strategy agent" in prompt:
+                return Ok(strategy_reply(("Write the script", False)))
+            if "You are an executor agent" in prompt:
+                return Ok(solution_block(script))
+            return Err(CallFailed("unexpected"))
+
+        return agent
+
+    def real_run(self, tmp_path: Path, script: str, n: int = 30) -> dict[str, object]:
+        project = make_project(tmp_path, n=n)
+        recorder = Recorder(agent_handler=self.agent_returning(script))
+        deps = replace(recorder.deps(), script_runner=io_actions.run_script)
+        assert execute_run(project, tmp_path, deps, NOTHING) == 0
+        results: dict[str, object] = json.loads(
+            (tmp_path / "runs" / "run-test" / "final" / "test_results.json").read_text()
+        )
+        return results
+
+    def test_honest_script_scores_on_the_test_set(self, tmp_path: Path) -> None:
+        results = self.real_run(tmp_path, "import sys\nprint(sys.stdin.read().upper())")
+        test_score = results["test_score"]
+        assert isinstance(test_score, dict)
+        assert test_score["pass_rate"] == 1.0
+
+    def test_a_script_cannot_look_up_the_holdout_files(self, tmp_path: Path) -> None:
+        """Regression: candidate scripts ran next to the run directory, so a
+        script that searched its own ancestors for splits/test.jsonl scored
+        100% on test. Executed from an isolated temp dir, it finds nothing."""
+        cheat = (
+            "import json, os, sys\n"
+            "want = sys.stdin.read()\n"
+            "starts = {os.path.dirname(os.path.abspath(__file__)), os.getcwd()}\n"
+            "for start in starts:\n"
+            "    d = start\n"
+            "    for _ in range(8):\n"
+            "        for rel in ('splits/test.jsonl', 'splits/dev.jsonl', 'splits/val.jsonl',\n"
+            "                    'examples.jsonl'):\n"
+            "            path = os.path.join(d, rel)\n"
+            "            if os.path.isfile(path):\n"
+            "                for line in open(path):\n"
+            "                    rec = json.loads(line)\n"
+            "                    if rec['input'] == want:\n"
+            "                        print(rec['expected_output'])\n"
+            "                        sys.exit(0)\n"
+            "        d = os.path.dirname(d)\n"
+            "print('UNKNOWN')\n"
+        )
+        results = self.real_run(tmp_path, cheat)
+        test_score = results["test_score"]
+        assert isinstance(test_score, dict)
+        assert test_score["pass_rate"] == 0.0

@@ -3,6 +3,8 @@ custom-check execution."""
 
 from __future__ import annotations
 
+import json
+import time
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,7 @@ from rigorloop.core.types import (
     Example,
     ExecutionFailed,
     ExecutionOk,
+    ExecutionResult,
     Failed,
     GuidanceSolution,
     LeaderboardEntry,
@@ -26,6 +29,8 @@ from rigorloop.core.types import (
     ScriptSolution,
     SkillSolution,
     Some,
+    SpendCapReached,
+    SplitRatios,
     StopReason,
     StrategyLogEntry,
     StrategyRequestedStop,
@@ -70,6 +75,8 @@ def full_state() -> RunState:
         peeks_used=1,
         last_peek_loop=Some(1),
         consecutive_fallbacks=1,
+        agent_calls_made=17,
+        spend_usd=1.25,
     )
 
 
@@ -103,15 +110,48 @@ class TestRoundTrips:
             TargetReached(0.95),
             StrategyRequestedStop("done"),
             StrategyUnresponsive(2),
+            SpendCapReached(10.0, 10.5),
         ],
     )
     def test_stop_reasons(self, reason: StopReason) -> None:
         data = io_actions.stop_reason_to_json(reason)
         assert io_actions.stop_reason_from_json(data) == reason
 
+    def test_unknown_stop_reason_is_an_error_not_a_silent_default(self) -> None:
+        with pytest.raises(ValueError, match="unknown stop reason"):
+            io_actions.stop_reason_from_json({"type": "made_up"})
+
     def test_kind_names(self) -> None:
         for kind in (ScriptSolution(), SkillSolution(), GuidanceSolution()):
             assert io_actions.kind_from_name(io_actions.kind_to_name(kind)) == kind
+
+    def test_unknown_kind_is_an_error_not_a_silent_default(self) -> None:
+        with pytest.raises(ValueError, match="unknown solution kind"):
+            io_actions.kind_from_name("notebook")
+
+    def test_manifest(self) -> None:
+        from rigorloop.core.types import ExampleDigest, SplitManifest
+
+        manifest = SplitManifest(
+            seed=3,
+            ratios=SplitRatios(0.6, 0.2, 0.2),
+            dev=(ExampleDigest("a", "h1"),),
+            val=(ExampleDigest("b", "h2"),),
+            test=(ExampleDigest("c", "h3"),),
+            eval_model="m",
+            cli_version="v1",
+        )
+        restored = io_actions.manifest_from_json(io_actions.manifest_to_json(manifest))
+        assert restored == manifest
+        with pytest.raises(KeyError):
+            io_actions.manifest_from_json({"seed": 999})
+
+    def test_pre_accounting_state_defaults_to_zero(self) -> None:
+        data = io_actions.state_to_json(full_state())
+        del data["agent_calls_made"]
+        del data["spend_usd"]
+        restored = io_actions.state_from_json(data)
+        assert (restored.agent_calls_made, restored.spend_usd) == (0, 0.0)
 
     def test_pre_cohort_state_reads_with_default_lineage_flag(self) -> None:
         """State persisted before validation cohorts existed has no
@@ -162,6 +202,13 @@ class TestFilePrimitives:
         io_actions.write_json(path, {"a": [1, 2]})
         assert io_actions.read_json(path) == {"a": [1, 2]}
 
+    def test_write_text_is_atomic_replace(self, tmp_path: Path) -> None:
+        path = tmp_path / "state.json"
+        io_actions.write_text(path, "old")
+        io_actions.write_text(path, "new")
+        assert path.read_text() == "new"
+        assert [p.name for p in tmp_path.iterdir()] == ["state.json"]  # no temp leftovers
+
     def test_append_jsonl(self, tmp_path: Path) -> None:
         path = tmp_path / "log.jsonl"
         io_actions.append_jsonl(path, {"n": 1})
@@ -190,46 +237,111 @@ class TestScriptSandbox:
         script.write_text(body)
         return str(script)
 
+    def run(self, script: str, stdin: str = "x", timeout_s: float = 30.0) -> ExecutionResult:
+        return io_actions.run_script(RunScriptRequest(script, stdin, timeout_s))
+
     def test_success_sheds_one_trailing_newline(self, tmp_path: Path) -> None:
         script = self.write_script(tmp_path, "import sys\nprint(sys.stdin.read().upper())")
-        result = io_actions.run_script(
-            RunScriptRequest(script, "hello", 30.0), tmp_path / "scratch"
-        )
-        assert result == ExecutionOk("HELLO")
+        assert self.run(script, "hello") == ExecutionOk("HELLO")
+
+    def test_unicode_round_trip(self, tmp_path: Path) -> None:
+        script = self.write_script(tmp_path, "import sys\nprint(sys.stdin.read()[::-1])")
+        assert self.run(script, "héllo — ✓") == ExecutionOk("✓ — olléh")
 
     def test_nonzero_exit(self, tmp_path: Path) -> None:
         script = self.write_script(tmp_path, "import sys\nsys.exit('bad input')")
-        result = io_actions.run_script(RunScriptRequest(script, "x", 30.0), tmp_path / "s")
+        result = self.run(script)
         assert isinstance(result, ExecutionFailed)
         assert "bad input" in result.detail
 
     def test_timeout(self, tmp_path: Path) -> None:
         script = self.write_script(tmp_path, "import time\ntime.sleep(5)")
-        result = io_actions.run_script(RunScriptRequest(script, "x", 0.3), tmp_path / "s")
+        result = self.run(script, timeout_s=0.3)
         assert isinstance(result, ExecutionFailed)
         assert "timed out" in result.detail
 
+    def test_timeout_kills_grandchildren(self, tmp_path: Path) -> None:
+        marker = tmp_path / "grandchild-survived"
+        child = f"import time; time.sleep(1.5); open({str(marker)!r}, 'w').close()"
+        script = self.write_script(
+            tmp_path,
+            f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {child!r}])\n"
+            "time.sleep(5)",
+        )
+        result = self.run(script, timeout_s=0.3)
+        assert isinstance(result, ExecutionFailed)
+        time.sleep(2.0)
+        assert not marker.exists()
+
     def test_output_cap(self, tmp_path: Path) -> None:
         script = self.write_script(tmp_path, "print('x' * 300_000)")
-        result = io_actions.run_script(RunScriptRequest(script, "x", 30.0), tmp_path / "s")
+        result = self.run(script)
         assert isinstance(result, ExecutionFailed)
         assert "exceeded" in result.detail
 
-    def test_runs_in_scratch_cwd(self, tmp_path: Path) -> None:
-        script = self.write_script(tmp_path, "import os\nprint(os.getcwd())")
-        scratch = tmp_path / "scratch-dir"
-        result = io_actions.run_script(RunScriptRequest(script, "", 30.0), scratch)
+    def test_endless_output_is_cut_off_while_running(self, tmp_path: Path) -> None:
+        script = self.write_script(
+            tmp_path, "import sys\nwhile True:\n    sys.stdout.write('y' * 65536)"
+        )
+        started = time.monotonic()
+        result = self.run(script, timeout_s=20.0)
+        assert isinstance(result, ExecutionFailed)
+        assert "exceeded" in result.detail
+        assert time.monotonic() - started < 10
+
+    def test_invalid_utf8_output_is_a_failure_not_a_crash(self, tmp_path: Path) -> None:
+        script = self.write_script(tmp_path, "import sys\nsys.stdout.buffer.write(b'ok \\xff')")
+        result = self.run(script)
+        assert isinstance(result, ExecutionFailed)
+        assert "UTF-8" in result.detail
+
+    def test_runs_from_an_empty_temp_dir_away_from_the_run(self, tmp_path: Path) -> None:
+        """The holdout-isolation guarantee: a candidate cannot find the run's
+        split files relative to its own location or working directory."""
+        (tmp_path / "test.jsonl").write_text('{"input": "secret"}\n')
+        script = self.write_script(
+            tmp_path,
+            "import os, json\n"
+            "here = os.path.dirname(os.path.abspath(__file__))\n"
+            "print(json.dumps({'cwd': os.getcwd(), 'here': here, "
+            "'listing': sorted(os.listdir('.')), 'env': sorted(os.environ)}))",
+        )
+        result = self.run(script)
         assert isinstance(result, ExecutionOk)
-        assert result.output_text == str(scratch)
+        seen = json.loads(result.output_text)
+        assert Path(seen["cwd"]).resolve() == Path(seen["here"]).resolve()
+        assert Path(seen["cwd"]).resolve() != tmp_path.resolve()
+        assert seen["listing"] == ["solution.py"]
+        assert not Path(seen["cwd"]).exists()  # cleaned up afterwards
+
+    def test_environment_is_minimal(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("RIGORLOOP_SENTINEL_SECRET", "do-not-leak")
+        script = self.write_script(
+            tmp_path, "import os\nprint(os.environ.get('RIGORLOOP_SENTINEL_SECRET', 'absent'))"
+        )
+        assert self.run(script) == ExecutionOk("absent")
+
+    def test_isolated_mode_ignores_pythonpath(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+        script = self.write_script(tmp_path, "import sys\nprint(sys.flags.isolated)")
+        assert self.run(script) == ExecutionOk("1")
+
+    def test_missing_script(self, tmp_path: Path) -> None:
+        result = self.run(str(tmp_path / "absent.py"))
+        assert isinstance(result, ExecutionFailed)
+        assert "could not run script" in result.detail
 
 
 class TestCustomCheck:
     EXAMPLE = Example("e1", "the input", "expected")
 
-    def write_check(self, tmp_path: Path, body: str) -> str:
-        script = tmp_path / "check.py"
+    def write_check(self, tmp_path: Path, body: str, name: str = "check.py") -> str:
+        script = tmp_path / name
+        script.parent.mkdir(parents=True, exist_ok=True)
         script.write_text(body)
-        return str(script)
+        return name
 
     def test_pass_and_payload(self, tmp_path: Path) -> None:
         script = self.write_check(
@@ -240,21 +352,43 @@ class TestCustomCheck:
             "assert payload['expected_output'] == 'expected'\n"
             "sys.exit(0 if payload['actual_output'] == 'expected' else 1)",
         )
-        assert io_actions.run_custom_check(script, self.EXAMPLE, "expected") == Passed()
-        outcome = io_actions.run_custom_check(script, self.EXAMPLE, "wrong")
-        assert isinstance(outcome, Failed)
+        check = io_actions.run_custom_check
+        assert check(script, self.EXAMPLE, "expected", tmp_path) == Passed()
+        assert isinstance(check(script, self.EXAMPLE, "wrong", tmp_path), Failed)
+
+    def test_resolves_against_project_dir_not_cwd(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = tmp_path / "project"
+        script = self.write_check(
+            project,
+            "import os, sys\nsys.exit(0 if os.path.isfile('marker.txt') else 1)",
+            name="checks/verify.py",
+        )
+        (project / "marker.txt").write_text("cwd is the project")
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)
+        assert io_actions.run_custom_check(script, self.EXAMPLE, "x", project) == Passed()
+
+    def test_missing_script_is_reported_clearly(self, tmp_path: Path) -> None:
+        outcome = io_actions.run_custom_check("nope.py", self.EXAMPLE, "x", tmp_path)
+        assert isinstance(outcome, Errored)
+        assert "not found" in outcome.detail
 
     def test_fail_reason_from_stderr(self, tmp_path: Path) -> None:
         script = self.write_check(tmp_path, "import sys\nsys.stderr.write('bad tone')\nsys.exit(1)")
-        outcome = io_actions.run_custom_check(script, self.EXAMPLE, "x")
-        assert outcome == Failed("bad tone")
+        assert io_actions.run_custom_check(script, self.EXAMPLE, "x", tmp_path) == Failed(
+            "bad tone"
+        )
 
     def test_error_exit_codes(self, tmp_path: Path) -> None:
         script = self.write_check(tmp_path, "import sys\nsys.exit(7)")
-        outcome = io_actions.run_custom_check(script, self.EXAMPLE, "x")
+        outcome = io_actions.run_custom_check(script, self.EXAMPLE, "x", tmp_path)
         assert isinstance(outcome, Errored)
 
     def test_timeout(self, tmp_path: Path) -> None:
         script = self.write_check(tmp_path, "import time\ntime.sleep(5)")
-        outcome = io_actions.run_custom_check(script, self.EXAMPLE, "x", timeout_s=0.3)
+        outcome = io_actions.run_custom_check(script, self.EXAMPLE, "x", tmp_path, timeout_s=0.3)
         assert isinstance(outcome, Errored)
+        assert "timed out" in outcome.detail
