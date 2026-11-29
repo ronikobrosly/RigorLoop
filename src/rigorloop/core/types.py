@@ -123,6 +123,14 @@ class PowerWarning:
     message: str
 
 
+@dataclass(frozen=True, slots=True)
+class DecisionRuleWarning:
+    """A configured decision rule (progress/plateau, target stop) that the
+    validation set is too small to exercise meaningfully."""
+
+    message: str
+
+
 # --------------------------------------------------------------------------
 # Solutions
 # --------------------------------------------------------------------------
@@ -364,12 +372,19 @@ class StrategyUnresponsive:
     consecutive_fallbacks: int
 
 
+@dataclass(frozen=True, slots=True)
+class SpendCapReached:
+    cap_usd: float
+    spent_usd: float
+
+
 type StopReason = (
     BudgetExhausted
     | ValidationPlateau
     | TargetReached
     | StrategyRequestedStop
     | StrategyUnresponsive
+    | SpendCapReached
 )
 
 
@@ -414,6 +429,9 @@ class RunState:
     peeks_used: int
     last_peek_loop: Option[int]
     consecutive_fallbacks: int
+    # Cumulative across resumes (the shell's per-process counters restart).
+    agent_calls_made: int = 0
+    spend_usd: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,7 +504,7 @@ class EvalPrompt:
     (any split). Its output returns to the harness as data, never into an
     AgentContextPrompt."""
 
-    system_prompt: Option[str]
+    system_prompt: str
     user_prompt: str
 
 
@@ -497,10 +515,14 @@ class EvalPrompt:
 
 @dataclass(frozen=True, slots=True)
 class AgentTextRequest:
+    """One headless model call. The system prompt REPLACES the agent
+    harness's default, so every call runs in a minimal, explicit context."""
+
     user_prompt: str
-    system_prompt: Option[str]
+    system_prompt: str
     model: str
     timeout_s: float
+    extra_args: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -576,7 +598,16 @@ class InvalidValue:
     detail: str
 
 
-type ConfigParseError = TomlSyntax | MissingKey | InvalidValue
+@dataclass(frozen=True, slots=True)
+class UnknownKey:
+    """A key the config schema does not know — almost always a typo that
+    would otherwise silently fall back to a default."""
+
+    key: str
+    suggestion: Option[str]
+
+
+type ConfigParseError = TomlSyntax | MissingKey | InvalidValue | UnknownKey
 
 
 @dataclass(frozen=True, slots=True)
@@ -600,6 +631,24 @@ class EnvelopeError:
 
 
 type AgentCallError = CallTimeout | CallFailed | EnvelopeError
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeBlocked:
+    """A difference between the stored run and the current project that
+    would make earlier scores incomparable; resuming must refuse."""
+
+    detail: str
+
+
+@dataclass(frozen=True, slots=True)
+class ResumeNotice:
+    """A difference that is safe to continue through but worth telling."""
+
+    detail: str
+
+
+type ResumeFinding = ResumeBlocked | ResumeNotice
 
 
 # --------------------------------------------------------------------------
@@ -627,6 +676,7 @@ class LoopConfig:
     dev_examples_in_prompt: int
     max_consecutive_eval_failures: int
     strategy_full_detail_loops: int
+    eval_concurrency: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -637,12 +687,15 @@ class ValidationConfig:
     patience: int
     target_pass_rate: Option[float]
     cohort_size: int
+    improvement_probability: float
 
 
 @dataclass(frozen=True, slots=True)
 class AgentConfig:
     model: str
     timeout_s: float
+    max_cost_usd: Option[float]
+    extra_args: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)

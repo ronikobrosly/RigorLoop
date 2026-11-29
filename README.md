@@ -35,12 +35,14 @@ validation peeks) only pays off when overfitting is a real risk.
 
 - **Python ≥ 3.12** on Linux or macOS (Windows is not supported in v1)
 - The **[claude CLI](https://claude.com/claude-code)** installed and
-  authenticated (`claude --version` should work) — agents are invoked
-  headless and tool-less via `claude -p`
+  authenticated (`claude --version` should work; `rigorloop run` checks it
+  before spending anything) — agents are invoked headless and tool-less via
+  `claude -p`
 - **Examples: the more, the better.** RigorLoop will run with a couple dozen,
   but it will warn you plainly about what small sets can and cannot prove
-  (with ~30 examples, a validation set of 6 can only distinguish pass-rate
-  differences of roughly ±40 points). Aim for 100+ if you can.
+  (with ~30 examples, a validation set of 6 pins a pass rate down only to
+  about ±40 points, and a challenger must win 3 of its 6 examples outright to
+  count as progress). Aim for 100+ if you can.
 - A budget: every loop spends real model calls. `rigorloop check` estimates
   the call count before you commit (skill/guidance artifacts cost far more to
   evaluate than scripts, because *evaluating* each example is itself a model
@@ -127,19 +129,25 @@ seed   = 17                        # same seed => same split, always
 max_loops              = 12        # hard cap on strategy loops
 executors_per_loop     = 4         # concurrent solution builders per loop
 dev_examples_in_prompt = 30        # examples each builder sees (resampled per loop)
+eval_concurrency       = 4         # examples evaluated in parallel per candidate
 
 [validation]
 val_every        = 3               # scheduled validation checkpoint cadence
 max_peeks        = 10              # total candidate validation evaluations per run
 cohort_size      = 2               # candidates validated per checkpoint: top dev
                                    # scorers + one diverse (non-champion-based) slot
-patience         = 2               # checkpoint loops without real improvement => stop
-target_pass_rate = 0.95            # optional: stop early once the validation score's
-                                   # lower confidence bound clears this
+patience         = 2               # checkpoint loops without credible improvement => stop
+improvement_probability = 0.9      # posterior P(challenger truly better) needed to
+                                   # count as progress (see "How it stays honest")
+# target_pass_rate = 0.9           # optional: stop early once the validation score's
+                                   # 95% LOWER bound clears this (0.95 needs >= 73
+                                   # validation examples; `check` warns if unreachable)
 
 [agents]
-model     = "claude-sonnet-5"      # model for all agent roles
-timeout_s = 300
+model        = "claude-sonnet-5-5" # model for all agent roles
+timeout_s    = 300
+# max_cost_usd = 20.0              # stop between loops once CLI-reported spend reaches this
+# extra_args   = ["--bare"]        # appended to every `claude` call (see below)
 
 [[checks]]
 type = "json_equality"
@@ -153,17 +161,26 @@ The knobs that matter most in practice:
 - **`max_loops` × `executors_per_loop`** — your primary cost lever.
 - **`max_peeks` / `cohort_size` / `patience`** — how many candidate evaluations
   the loop may spend on the validation set, how many candidates each checkpoint
-  compares, and how long the loop tolerates no genuine (beyond-noise)
-  improvement before stopping. For expensive artifact kinds (skill/guidance),
-  every validation evaluation is a model call per example — keep `cohort_size`
-  small and watch the budget estimate.
+  compares, and how long the loop tolerates no credible improvement before
+  stopping. For expensive artifact kinds (skill/guidance), every validation
+  evaluation is a model call per example — keep `cohort_size` small and watch
+  the budget estimate.
+- **`max_cost_usd`** — a spend cap, using the cost the claude CLI reports per
+  call. It is checked between loops, so a run can overshoot by up to one
+  loop's spend.
 - **`seed`** — makes the split reproducible; changing it reshuffles which
   examples land in the holdout.
 
+Unknown keys are an error (with a "did you mean" hint), so a typo such as
+`max_peek` can never silently fall back to a default.
+
 ## How it stays honest
 
-- Your examples are split once, up front; the split is fingerprinted so a
-  resumed run can never quietly reshuffle it.
+- Your examples are split once, up front; the split, the task description and
+  the evaluation-defining config (checks, model, split settings) are
+  fingerprinted, so a resumed run refuses to continue if any of them changed.
+  Budget knobs such as `max_loops` may change on resume (to extend a run),
+  and a claude CLI upgrade between sessions is recorded, not fatal.
 - The building agents only ever see **dev** examples. Validation scores reach
   the strategy agent only as aggregates; test examples reach no agent, ever.
 - The artifact each loop refines is the **validation champion** — the
@@ -172,10 +189,21 @@ The knobs that matter most in practice:
   candidates plus one diverse alternative not built on the champion), so a
   candidate that is slightly worse on dev but generalizes better still gets
   discovered. The dev leaderboard is a diagnostic, not a selection rule.
-- "Improved" always means *beyond the statistical noise band* (paired tests),
-  not just a higher number — so the loop doesn't chase luck. Early stopping on
-  `target_pass_rate` likewise requires the validation score's *lower
-  confidence bound* to clear the target, not a lucky point estimate.
+- "Improved" always means *credibly better on paired validation evidence*,
+  not just a higher number — so the loop doesn't chase luck. A challenger
+  displaces the champion as progress only when the posterior probability that
+  it is truly better (a paired Bayesian sign test on the examples where the
+  two disagree) reaches `improvement_probability` (default 0.9: e.g. 3 more
+  validation passes than the champion with no regressions). Earlier versions
+  required an exact McNemar test at p < 0.05, which needs six or more
+  one-sided wins — on a 20-example validation set even a 60% → 85% jump didn't
+  count, so the plateau rule ended runs that were still improving. The
+  posterior rule is deliberately more permissive; the cost of a wrongly
+  counted improvement is only a longer search, because the final number comes
+  from the untouched test set. Early stopping on `target_pass_rate` requires
+  the validation score's *lower confidence bound* to clear the target, not a
+  lucky point estimate. `rigorloop check` warns when your validation set is
+  too small for either rule to work.
 - The validation set (capped, counted peeks) steers the search and picks the
   winner — which is ordinary model selection, but it means the winner's
   validation score is optimistically biased. That is exactly what the **test
@@ -192,10 +220,23 @@ Related caveat: RigorLoop deduplicates *exact* duplicate inputs before splitting
 
 ## Other things worth knowing
 
-- **RigorLoop runs generated code on your machine.** Candidate scripts and
-  `custom_python` checks execute as subprocesses with timeouts and output
-  caps — guardrails, not a security boundary. Run inside a container/VM if
-  that worries you. See `SECURITY.md`.
+- **RigorLoop runs generated code on your machine.** Each candidate script
+  runs from a copy in a fresh, empty temp directory (never next to the run's
+  split files), in Python's isolated mode, with a minimal environment, a hard
+  timeout that kills its whole process group, and a byte cap on output —
+  guardrails, not a security boundary. A determined script can still read
+  any file your user can. Run inside a container/VM if that worries you. See
+  `SECURITY.md`. `custom_python` checks are your own code: they run with the
+  project directory as their working directory, and `script_path` is
+  resolved relative to it.
+- **How agents are invoked.** Every call is `claude -p` with tools disabled,
+  JSON output, an explicit `--system-prompt` that *replaces* Claude Code's
+  default one, `--no-session-persistence`, `--strict-mcp-config` (no MCP
+  servers), and a throwaway empty working directory, so your project's
+  `CLAUDE.md` and settings never reach the agents. Your user-level Claude Code
+  configuration can still apply; if you authenticate with an API key, set
+  `extra_args = ["--bare"]` in `[agents]` for a fully minimal context.
+  Transport failures are retried twice with backoff; timeouts are not.
 - Your task description and dev examples are sent to the model; validation
   and test examples are embedded one at a time in evaluation calls. Don't
   include data that must not leave your machine.
@@ -248,7 +289,7 @@ discipline:
   only ever see dev examples, and the test set is scored exactly once, at
   the end;
 - **statistics instead of vibes** — confidence intervals on every score,
-  paired tests so "improved" means beyond the noise band, and a counted,
+  paired evidence so "improved" means credibly better, not luckier, and a counted,
   capped budget of validation peeks;
 - **search instead of one shot** — a strategy agent directing concurrent
   executors across many loops, keeping the candidate with the best evidence
@@ -292,9 +333,10 @@ holdout (see "The final test set is only honest once" above).
 
 ## Contributing & development
 
-See [`CONTRIBUTING.md`](CONTRIBUTING.md). The design plan is in `PLAN.md`, the
-packaging/release plan in `PACKAGING_PLAN.md`, and the (strict) coding rules
-in `CODING_STYLE.md`.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) and the (strict) coding rules in
+[`CODING_STYLE.md`](CODING_STYLE.md). The original design and packaging plans
+are archived in [`stale_markdowns/`](stale_markdowns/) for history; the code
+and this README are the source of truth.
 
 ## License
 

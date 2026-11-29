@@ -9,6 +9,7 @@ from hypothesis import strategies as st
 
 from rigorloop.core import scoring_calcs
 from rigorloop.core.types import (
+    NOTHING,
     CheckPassRate,
     CustomPython,
     Errored,
@@ -25,6 +26,7 @@ from rigorloop.core.types import (
     NumericTolerance,
     Passed,
     RegexMatch,
+    Some,
 )
 
 pytestmark = pytest.mark.unit
@@ -64,6 +66,36 @@ class TestDeterministicChecks:
             scoring_calcs.evaluate_deterministic_check(check, "not json", "{}"), Errored
         )
 
+    @pytest.mark.parametrize(
+        ("expected", "actual"),
+        [
+            ('{"active": true}', '{"active": 1}'),
+            ('{"active": false}', '{"active": 0}'),
+            ("[1, 0]", "[true, false]"),
+            ("1.0", "true"),
+        ],
+    )
+    def test_json_booleans_never_equal_numbers(self, expected: str, actual: str) -> None:
+        """Regression: Python's True == 1 made `true` match `1`."""
+        outcome = scoring_calcs.evaluate_deterministic_check(JsonEquality(), expected, actual)
+        assert isinstance(outcome, Failed)
+
+    @pytest.mark.parametrize(
+        ("expected", "actual"),
+        [("1", "1.0"), ("[1e2]", "[100]"), ('{"x": -0.5}', '{"x": -5e-1}'), ("true", "true")],
+    )
+    def test_json_numbers_compare_by_value(self, expected: str, actual: str) -> None:
+        assert scoring_calcs.evaluate_deterministic_check(JsonEquality(), expected, actual) == (
+            Passed()
+        )
+
+    def test_json_number_precision_is_exact(self) -> None:
+        # Two distinct literals that collapse to the same float must differ.
+        outcome = scoring_calcs.evaluate_deterministic_check(
+            JsonEquality(), "0.10000000000000000001", "0.1"
+        )
+        assert isinstance(outcome, Failed)
+
     def test_regex_match(self) -> None:
         assert (
             scoring_calcs.evaluate_deterministic_check(RegexMatch(r"\d{3}"), "", "abc 123")
@@ -100,6 +132,21 @@ class TestJudgeAggregation:
         outcome = scoring_calcs.judge_outcome(self.CHECK, (), 3)
         assert isinstance(outcome, Errored)
 
+    def test_errors_stay_in_the_denominator(self) -> None:
+        """Regression: one pass + two failed calls used to be a 1/1 pass."""
+        outcome = scoring_calcs.judge_outcome(self.CHECK, (JudgeVerdict(True, ""),), 2)
+        assert isinstance(outcome, Errored)
+        assert "undetermined" in outcome.detail
+
+    def test_enough_passes_despite_errors_still_pass(self) -> None:
+        verdicts = (JudgeVerdict(True, ""), JudgeVerdict(True, ""))
+        assert scoring_calcs.judge_outcome(self.CHECK, verdicts, 1) == Passed()
+
+    def test_a_decisive_fail_is_a_fail_even_with_errors(self) -> None:
+        verdicts = (JudgeVerdict(False, "no"), JudgeVerdict(False, "nope"))
+        outcome = scoring_calcs.judge_outcome(self.CHECK, verdicts, 1)
+        assert isinstance(outcome, Failed)
+
     def test_threshold_boundary_is_inclusive(self) -> None:
         strict = LlmJudge(rubric="r", n_samples=2, pass_threshold=0.5)
         verdicts = (JudgeVerdict(True, ""), JudgeVerdict(False, ""))
@@ -131,26 +178,90 @@ class TestWilson:
         assert passes / n - epsilon <= high <= 1.0
 
 
-class TestBootstrap:
-    def test_deterministic_for_seed(self) -> None:
-        values = tuple(float(v) for v in (1, 2, 3, 4, 5, 6, 7, 8))
-        assert scoring_calcs.bootstrap_ci(values, seed=42) == scoring_calcs.bootstrap_ci(
-            values, seed=42
-        )
-        assert scoring_calcs.bootstrap_ci(values, seed=42) != scoring_calcs.bootstrap_ci(
-            values, seed=43
-        )
+class TestTargetReachability:
+    def test_known_minimum_sizes(self) -> None:
+        # A perfect score's Wilson lower bound is n / (n + z^2).
+        assert scoring_calcs.min_examples_for_target(0.95) == Some(73)
+        assert scoring_calcs.min_examples_for_target(0.9) == Some(35)
+        assert scoring_calcs.min_examples_for_target(1.0) == NOTHING
 
-    def test_brackets_the_mean(self) -> None:
-        values = tuple(float(v) for v in (2, 4, 4, 4, 5, 5, 7, 9))
-        low, high = scoring_calcs.bootstrap_ci(values, seed=7)
-        mean = sum(values) / len(values)
-        assert low <= mean <= high
-        assert min(values) <= low and high <= max(values)
+    @given(st.floats(min_value=0.05, max_value=0.99))
+    def test_minimum_is_tight(self, target: float) -> None:
+        needed = scoring_calcs.min_examples_for_target(target)
+        assert isinstance(needed, Some)
+        n = needed.value
+        assert scoring_calcs.wilson_interval(n, n)[0] >= target
+        assert n == 1 or scoring_calcs.wilson_interval(n - 1, n - 1)[0] < target
 
-    def test_empty_and_constant(self) -> None:
-        assert scoring_calcs.bootstrap_ci((), seed=1) == (0.0, 0.0)
-        assert scoring_calcs.bootstrap_ci((3.0, 3.0, 3.0), seed=1) == (3.0, 3.0)
+
+class TestImprovementProbability:
+    def test_known_values(self) -> None:
+        # b one-sided wins, no losses: 1 - 2^-(b+1).
+        win = scoring_calcs.improvement_probability
+        assert win((True, True, True), (False, False, False)) == pytest.approx(0.9375)
+        assert win((True, True), (False, False)) == pytest.approx(0.875)
+        # 7 wins vs 2 losses: P(Bin(10, 1/2) <= 7) = 1 - (45 + 10 + 1) / 1024.
+        challenger = (True,) * 7 + (False,) * 2
+        incumbent = (False,) * 7 + (True,) * 2
+        assert win(challenger, incumbent) == pytest.approx(968 / 1024)
+
+    def test_no_discordance_is_a_coin_flip(self) -> None:
+        same = (True, False, True)
+        assert scoring_calcs.improvement_probability(same, same) == 0.5
+        assert scoring_calcs.improvement_probability((), ()) == 0.5
+        assert scoring_calcs.improvement_probability((True,), (True, False)) == 0.5
+
+    @given(st.lists(st.tuples(st.booleans(), st.booleans()), max_size=40))
+    def test_antisymmetry(self, pairs: list[tuple[bool, bool]]) -> None:
+        a = tuple(x for x, _ in pairs)
+        b = tuple(y for _, y in pairs)
+        forward = scoring_calcs.improvement_probability(a, b)
+        backward = scoring_calcs.improvement_probability(b, a)
+        assert 0.0 < forward < 1.0
+        assert forward + backward == pytest.approx(1.0)
+
+    def test_registers_gains_mcnemar_cannot_on_small_sets(self) -> None:
+        """The motivating case: 20 validation examples, 60% -> 85% with no
+        regressions is 5 one-sided wins — p = 0.0625 (not significant), but a
+        posterior of 0.98 (credible)."""
+        incumbent = (True,) * 12 + (False,) * 8
+        challenger = (True,) * 17 + (False,) * 3
+        assert not scoring_calcs.significantly_better(challenger, incumbent)
+        assert scoring_calcs.credibly_better(challenger, incumbent, 0.9)
+
+    def test_min_credible_wins(self) -> None:
+        assert scoring_calcs.min_credible_wins(20, 0.9) == Some(3)
+        assert scoring_calcs.min_credible_wins(20, 0.99) == Some(6)
+        assert scoring_calcs.min_credible_wins(2, 0.9) == NOTHING
+
+
+class TestStreakCutoff:
+    @pytest.mark.parametrize(
+        ("failures", "limit", "expected"),
+        [
+            ((), 3, NOTHING),
+            ((False, False, False), 1, NOTHING),
+            ((True, True, False, True, True), 3, NOTHING),
+            ((True, True, True), 3, Some(3)),
+            ((False, True, True, True, False), 3, Some(4)),
+            ((True,), 1, Some(1)),
+        ],
+    )
+    def test_matches_the_sequential_protocol(
+        self, failures: tuple[bool, ...], limit: int, expected: object
+    ) -> None:
+        assert scoring_calcs.streak_cutoff(failures, limit) == expected
+
+    @given(st.lists(st.booleans(), max_size=30), st.integers(min_value=1, max_value=6))
+    def test_property_agrees_with_a_reference_loop(self, failures: list[bool], limit: int) -> None:
+        run, cutoff = 0, None
+        for i, failed in enumerate(failures, start=1):
+            run = run + 1 if failed else 0
+            if run >= limit:
+                cutoff = i
+                break
+        expected = Some(cutoff) if cutoff is not None else NOTHING
+        assert scoring_calcs.streak_cutoff(tuple(failures), limit) == expected
 
 
 class TestMcNemar:

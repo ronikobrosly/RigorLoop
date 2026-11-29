@@ -23,21 +23,26 @@ from rigorloop.core.types import (
     Some,
 )
 from rigorloop.shell.cli import execute_run
-from tests.conftest import Recorder, make_project, scripted_agent
+from tests.conftest import Recorder, is_eval_request, make_project, scripted_agent
 from tests.test_e2e import TestJudgeCheck, TestSkillKind, make_steering_scenario
 
 pytestmark = pytest.mark.e2e
 
 
 def agent_context_prompts(requests: list[AgentTextRequest]) -> list[str]:
-    """Agent-context prompts are exactly the strategy/executor calls; both
-    channels flow through the same runner, so classify by their preambles."""
-    return [
-        r.user_prompt
+    """Agent-context prompts are exactly the strategy/executor calls (both
+    channels flow through the same runner). Their system AND user prompts are
+    scanned; each call is classified both by preamble and by system prompt,
+    and the two classifications must agree."""
+    context = [
+        r
         for r in requests
         if "You are the strategy agent" in r.user_prompt
         or "You are an executor agent" in r.user_prompt
     ]
+    assert all(not is_eval_request(r) for r in context)
+    assert sum(1 for r in requests if not is_eval_request(r)) == len(context)
+    return [f"{r.system_prompt}\n{r.user_prompt}" for r in context]
 
 
 def holdout_fragments(project_dir: Path) -> list[str]:
@@ -77,9 +82,7 @@ class TestNoValTestLeakage:
         assert_no_holdout_leakage(tmp_path, recorder)
         # Sanity check on the sanctioned channel: evaluation prompts DO carry
         # holdout inputs (that is their job), proving the scan has teeth.
-        eval_prompts = [
-            r.user_prompt for r in recorder.agent_requests if isinstance(r.system_prompt, Some)
-        ]
+        eval_prompts = [r.user_prompt for r in recorder.agent_requests if is_eval_request(r)]
         fragments = holdout_fragments(tmp_path)
         assert any(any(f in p for f in fragments) for p in eval_prompts)
 

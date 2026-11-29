@@ -9,6 +9,7 @@ from rigorloop.core.types import (
     BudgetExhausted,
     CandidateScore,
     Check,
+    DecisionRuleWarning,
     DuplicateWarning,
     GuidanceSolution,
     LlmJudge,
@@ -18,6 +19,7 @@ from rigorloop.core.types import (
     ScriptSolution,
     SkillSolution,
     SolutionKind,
+    SpendCapReached,
     StopReason,
     StrategyRequestedStop,
     StrategyUnresponsive,
@@ -33,8 +35,8 @@ def stop_reason_label(reason: StopReason) -> str:
             return f"loop budget exhausted ({max_loops} loops)"
         case ValidationPlateau(checkpoints):
             return (
-                f"validation plateau: {checkpoints} consecutive checkpoints without "
-                "improvement beyond the CI band"
+                f"validation plateau: {checkpoints} consecutive checkpoint loops without "
+                "a credible improvement on validation"
             )
         case TargetReached(pass_rate):
             return (
@@ -45,6 +47,8 @@ def stop_reason_label(reason: StopReason) -> str:
             return f"strategy agent requested stop: {why}"
         case StrategyUnresponsive(fallbacks):
             return f"strategy agent unresponsive ({fallbacks} consecutive malformed replies)"
+        case SpendCapReached(cap_usd, spent_usd):
+            return f"spend cap reached (${spent_usd:.2f} of ${cap_usd:.2f} reported by the CLI)"
 
 
 def _kind_name(kind: SolutionKind) -> str:
@@ -99,6 +103,7 @@ def render_check_summary(
     n_test: int,
     duplicates: tuple[DuplicateWarning, ...],
     warnings: tuple[PowerWarning, ...],
+    rule_warnings: tuple[DecisionRuleWarning, ...],
     budget: BudgetEstimate,
     model: str,
 ) -> str:
@@ -111,12 +116,16 @@ def render_check_summary(
         else "  (none)"
     )
     warn_lines = "\n".join(f"  - {w.message}" for w in warnings) if warnings else "  (none)"
+    rule_lines = (
+        "\n".join(f"  - {w.message}" for w in rule_warnings) if rule_warnings else "  (none)"
+    )
     return (
         "RigorLoop pre-run check\n"
         "=======================\n"
         f"Examples: {n_total} unique → dev {n_dev} / validation {n_val} / test {n_test}\n"
         f"Exact duplicates collapsed:\n{dup_lines}\n"
         f"Statistical power warnings:\n{warn_lines}\n"
+        f"Decision-rule warnings:\n{rule_lines}\n"
         "\n"
         f"Agent-call budget estimate (upper bound, model {model}):\n"
         f"  strategy calls:              {budget.strategy_calls}\n"
@@ -124,6 +133,8 @@ def render_check_summary(
         f"  solution evaluation calls:   {budget.solution_eval_calls}\n"
         f"  judge calls:                 {budget.judge_calls}\n"
         f"  total:                       {budget.total_calls}\n"
+        "  (transport and reformat retries can add calls; set agents.max_cost_usd to cap "
+        "spend)\n"
         "\n"
         "No tokens were spent by this command."
     )
@@ -146,7 +157,6 @@ def render_report(
     winner: ValidatedCandidate,
     test_score: CandidateScore,
     state: RunState,
-    agent_calls_made: int,
 ) -> str:
     per_check = (
         "\n".join(
@@ -171,10 +181,12 @@ def render_report(
         f"# RigorLoop report — run `{run_id}`\n\n"
         f"- Artifact kind: **{_kind_name(kind)}**\n"
         f"- Winning candidate: **{winner.candidate_id}**\n"
+        f"- Agent model: `{eval_model}` (claude CLI {cli_version})\n"
         f"- Stop reason: {stop_reason_label(stop_reason)}\n"
         f"- Loops completed: {state.loops_completed}\n"
         f"- Validation peeks used: {state.peeks_used}\n"
-        f"- Agent calls made: {agent_calls_made}\n\n"
+        f"- Agent calls made: {state.agent_calls_made}\n"
+        f"- Spend reported by the claude CLI: ${state.spend_usd:.2f}\n\n"
         "## Scores (95% Wilson intervals)\n\n"
         "| Set | Pass rate | CI | Passes |\n|---|---|---|---|\n"
         f"{_score_line('dev', winner.dev_score)}\n"

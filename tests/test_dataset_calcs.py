@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from rigorloop.core import dataset_calcs
+from rigorloop.core import config_calcs, dataset_calcs
 from rigorloop.core.types import (
+    NOTHING,
     BadRatios,
     Err,
     Example,
@@ -17,10 +19,15 @@ from rigorloop.core.types import (
     MissingField,
     NotAnObject,
     Ok,
+    ResumeBlocked,
+    ResumeNotice,
+    RunConfig,
+    Some,
+    SplitManifest,
     SplitRatios,
     TooFewExamples,
 )
-from tests.conftest import toy_examples, toy_examples_jsonl
+from tests.conftest import BASE_CONFIG, toy_examples, toy_examples_jsonl
 
 pytestmark = pytest.mark.unit
 
@@ -175,6 +182,79 @@ class TestManifest:
         assert not dataset_calcs.manifest_matches(manifest, second.value)
 
 
+class TestResumeFindings:
+    @staticmethod
+    def setup(
+        config_text: str = BASE_CONFIG,
+    ) -> tuple[SplitManifest, RunConfig]:
+        result = dataset_calcs.split_examples(toy_examples(30), RATIOS, seed=17)
+        assert isinstance(result, Ok)
+        parsed = config_calcs.parse_config(config_text)
+        assert isinstance(parsed, Ok)
+        manifest = dataset_calcs.build_manifest(result.value, RATIOS, 17, "m", "cli-1")
+        return manifest, parsed.value
+
+    def test_identical_run_has_no_findings(self) -> None:
+        manifest, config = self.setup()
+        task = dataset_calcs.text_hash("task")
+        assert (
+            dataset_calcs.resume_findings(manifest, manifest, config, config, Some(task), task)
+            == ()
+        )
+
+    def test_cli_upgrade_is_only_a_notice(self) -> None:
+        """Regression: resume used to refuse after any claude CLI update,
+        blaming the examples file."""
+        manifest, config = self.setup()
+        upgraded = replace(manifest, cli_version="cli-2")
+        task = dataset_calcs.text_hash("task")
+        findings = dataset_calcs.resume_findings(
+            manifest, upgraded, config, config, Some(task), task
+        )
+        assert len(findings) == 1
+        assert isinstance(findings[0], ResumeNotice)
+        assert "cli-1" in findings[0].detail and "cli-2" in findings[0].detail
+
+    def test_split_drift_blocks(self) -> None:
+        manifest, config = self.setup()
+        other = dataset_calcs.split_examples(toy_examples(31), RATIOS, seed=17)
+        assert isinstance(other, Ok)
+        drifted = dataset_calcs.build_manifest(other.value, RATIOS, 17, "m", "cli-1")
+        task = dataset_calcs.text_hash("task")
+        findings = dataset_calcs.resume_findings(
+            manifest, drifted, config, config, Some(task), task
+        )
+        assert [type(f) for f in findings] == [ResumeBlocked]
+        assert "mix examples" in findings[0].detail
+
+    def test_task_and_evaluation_settings_block(self) -> None:
+        manifest, config = self.setup()
+        _, changed = self.setup(BASE_CONFIG.replace('"exact_match"', '"json_equality"'))
+        findings = dataset_calcs.resume_findings(
+            manifest, manifest, config, changed, Some("old-hash"), "new-hash"
+        )
+        details = [f.detail for f in findings if isinstance(f, ResumeBlocked)]
+        assert any("task description changed" in d for d in details)
+        assert any("checks" in d for d in details)
+
+    def test_budget_knobs_are_notices(self) -> None:
+        manifest, config = self.setup()
+        _, extended = self.setup(BASE_CONFIG.replace("max_loops              = 4", "max_loops = 9"))
+        task = dataset_calcs.text_hash("task")
+        findings = dataset_calcs.resume_findings(
+            manifest, manifest, config, extended, Some(task), task
+        )
+        assert len(findings) == 1
+        assert isinstance(findings[0], ResumeNotice)
+        assert "loop.max_loops" in findings[0].detail
+
+    def test_legacy_run_without_task_hash_is_a_notice(self) -> None:
+        manifest, config = self.setup()
+        findings = dataset_calcs.resume_findings(manifest, manifest, config, config, NOTHING, "h")
+        assert len(findings) == 1
+        assert isinstance(findings[0], ResumeNotice)
+
+
 class TestPowerWarnings:
     def test_small_splits_warn(self) -> None:
         result = dataset_calcs.split_examples(toy_examples(15), RATIOS, seed=17)
@@ -183,7 +263,10 @@ class TestPowerWarnings:
         names = {w.split_name for w in warnings}
         assert {"validation", "test"} <= names
         val_warning = next(w for w in warnings if w.split_name == "validation")
-        assert "can only distinguish" in val_warning.message
+        # The half-width is the precision of ONE pass rate, and the message
+        # says so (it used to call it the smallest detectable difference).
+        assert "pins a pass rate down only to about" in val_warning.message
+        assert "can only distinguish" not in val_warning.message
         assert val_warning.half_width > 0.10
 
     def test_large_splits_do_not_warn(self) -> None:

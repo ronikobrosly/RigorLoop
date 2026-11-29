@@ -9,6 +9,7 @@ from rigorloop.core.types import (
     NOTHING,
     BudgetExhausted,
     CandidateScore,
+    DecisionRuleWarning,
     DuplicateWarning,
     GuidanceSolution,
     Ok,
@@ -17,6 +18,7 @@ from rigorloop.core.types import (
     RunState,
     ScriptSolution,
     SkillSolution,
+    SpendCapReached,
     StrategyRequestedStop,
     StrategyUnresponsive,
     TargetReached,
@@ -72,10 +74,13 @@ class TestCheckSummary:
             n_test=6,
             duplicates=(DuplicateWarning("dup input", 3),),
             warnings=(PowerWarning("test", 6, 0.4, "test set warning message"),),
+            rule_warnings=(DecisionRuleWarning("rule warning message"),),
             budget=budget,
             model="claude-test",
         )
         assert "dev 18 / validation 6 / test 6" in summary
+        assert "Decision-rule warnings:\n  - rule warning message" in summary
+        assert "agents.max_cost_usd" in summary
         assert "dup input" in summary
         assert "test set warning message" in summary
         assert "claude-test" in summary
@@ -83,8 +88,8 @@ class TestCheckSummary:
 
     def test_empty_sections(self) -> None:
         budget = report_calcs.estimate_budget(config(), 18, 6, 6)
-        summary = report_calcs.render_check_summary(30, 18, 6, 6, (), (), budget, "m")
-        assert "(none)" in summary
+        summary = report_calcs.render_check_summary(30, 18, 6, 6, (), (), (), budget, "m")
+        assert summary.count("(none)") == 3
 
 
 class TestStopReasonLabels:
@@ -97,12 +102,15 @@ class TestStopReasonLabels:
                 TargetReached(0.97),
                 StrategyRequestedStop("saturated"),
                 StrategyUnresponsive(2),
+                SpendCapReached(20.0, 21.5),
             )
         ]
         assert all(labels)
         assert "12" in labels[0]
+        assert "credible improvement" in labels[1]
         assert "97.0%" in labels[2]
         assert "saturated" in labels[3]
+        assert "$21.50 of $20.00" in labels[5]
 
 
 class TestRenderReport:
@@ -112,7 +120,7 @@ class TestRenderReport:
         )
 
     def test_report_content(self) -> None:
-        state = RunState(4, (), (), NOTHING, (), 3, NOTHING, 0)
+        state = RunState(4, (), (), NOTHING, (), 3, NOTHING, 0, agent_calls_made=42, spend_usd=3.5)
         report = report_calcs.render_report(
             run_id="run-1",
             kind=ScriptSolution(),
@@ -122,13 +130,14 @@ class TestRenderReport:
             winner=self.make_winner(),
             test_score=score(4, 6),
             state=state,
-            agent_calls_made=42,
         )
         assert "run-1" in report
         assert "cand-L2-d1" in report
         assert "Selection-bias caveat" in report
         assert "Validation peeks used: 3" in report
         assert "Agent calls made: 42" in report
+        assert "Spend reported by the claude CLI: $3.50" in report
+        assert "Agent model: `claude-test` (claude CLI cli-9)" in report
         assert "burns the holdout" in report
         # Script kind: no stochastic-evaluator caveat.
         assert "Stochastic evaluator caveat" not in report
@@ -145,7 +154,6 @@ class TestRenderReport:
             winner,
             score(6, 6),
             state,
-            7,
         )
         assert "**guidance**" in report
         assert "Stochastic evaluator caveat" in report
@@ -162,7 +170,6 @@ class TestRenderReport:
             winner,
             score(6, 6),
             state,
-            7,
         )
         assert "Stochastic evaluator caveat" in report
         assert "model-m" in report

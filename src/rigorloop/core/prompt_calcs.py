@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from rigorloop.core.types import (
     AgentContextPrompt,
+    AgentRole,
     Check,
     CustomPython,
     DevExample,
@@ -34,6 +35,33 @@ from rigorloop.core.types import (
 )
 
 _MAX_EXAMPLE_CHARS = 1500
+
+# Every agent call REPLACES the agent harness's default system prompt, so the
+# model sees only what RigorLoop sends: no coding-assistant persona, no
+# project instructions picked up from the working directory.
+_STRATEGY_SYSTEM = (
+    "You are the strategy agent of RigorLoop, an iterative loop-engineering framework. "
+    "You have no tools. Reason only from the information in the user message and reply "
+    "in exactly the format it requests."
+)
+_EXECUTOR_SYSTEM = (
+    "You are an executor agent of RigorLoop, an iterative loop-engineering framework. "
+    "You have no tools. Produce the requested artifact from the information in the user "
+    "message and reply in exactly the format it requests."
+)
+JUDGE_SYSTEM_PROMPT = (
+    "You are a strict, impartial grader. You have no tools. Judge only the candidate "
+    "output against the rubric and the gold-standard output you are given, and reply "
+    "with the requested JSON object only."
+)
+
+
+def agent_system_prompt(role: AgentRole) -> str:
+    match role:
+        case StrategyRole():
+            return _STRATEGY_SYSTEM
+        case ExecutorRole():
+            return _EXECUTOR_SYSTEM
 
 
 def kind_label(kind: SolutionKind) -> str:
@@ -315,7 +343,7 @@ def build_solution_eval_prompt(solution_content: str, example: Example) -> EvalP
         "output. Reply with the output only — no preamble, no explanation, no fences.\n\n"
         f"{solution_content}"
     )
-    return EvalPrompt(system_prompt=Some(system), user_prompt=example.input_text)
+    return EvalPrompt(system_prompt=system, user_prompt=example.input_text)
 
 
 def build_judge_prompt(rubric: str, example: Example, actual_output: str) -> EvalPrompt:
@@ -328,7 +356,7 @@ def build_judge_prompt(rubric: str, example: Example, actual_output: str) -> Eva
         "Reply with a single JSON object and nothing else: "
         '{"pass": true|false, "reason": "<one sentence>"}'
     )
-    return EvalPrompt(system_prompt=Nothing(), user_prompt=text)
+    return EvalPrompt(system_prompt=JUDGE_SYSTEM_PROMPT, user_prompt=text)
 
 
 def reformat_eval_prompt(prompt: EvalPrompt, detail: str) -> EvalPrompt:

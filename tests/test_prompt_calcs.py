@@ -19,7 +19,6 @@ from rigorloop.core.types import (
     JsonEquality,
     LlmJudge,
     NormalizedMatch,
-    Nothing,
     NumericTolerance,
     Ok,
     RegexMatch,
@@ -166,14 +165,12 @@ class TestEvalPrompts:
     def test_solution_eval_prompt(self) -> None:
         prompt = prompt_calcs.build_solution_eval_prompt("SKILL DOC BODY", self.EXAMPLE)
         assert prompt.user_prompt == "the raw input"
-        system = prompt.system_prompt
-        assert isinstance(system, Some)
-        assert "SKILL DOC BODY" in system.value
-        assert "output only" in system.value
+        assert "SKILL DOC BODY" in prompt.system_prompt
+        assert "output only" in prompt.system_prompt
 
     def test_judge_prompt(self) -> None:
         prompt = prompt_calcs.build_judge_prompt("THE RUBRIC", self.EXAMPLE, "candidate out")
-        assert prompt.system_prompt == Nothing()
+        assert prompt.system_prompt == prompt_calcs.JUDGE_SYSTEM_PROMPT
         assert "THE RUBRIC" in prompt.user_prompt
         assert "the raw input" in prompt.user_prompt
         assert "the gold output" in prompt.user_prompt
@@ -186,6 +183,16 @@ class TestEvalPrompts:
         assert redone.user_prompt.startswith(prompt.user_prompt)
         assert "not json" in redone.user_prompt
         assert redone.system_prompt == prompt.system_prompt
+
+
+class TestAgentSystemPrompts:
+    def test_roles_get_distinct_tool_less_system_prompts(self) -> None:
+        strategy = prompt_calcs.agent_system_prompt(StrategyRole())
+        executor = prompt_calcs.agent_system_prompt(ExecutorRole())
+        assert strategy != executor
+        assert "strategy agent" in strategy and "executor agent" in executor
+        for system in (strategy, executor, prompt_calcs.JUDGE_SYSTEM_PROMPT):
+            assert "no tools" in system
 
 
 class TestDescribeCheck:

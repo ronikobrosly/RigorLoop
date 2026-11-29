@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Manual live smoke test against the REAL claude CLI on the toy task.
-# Spends real tokens (a small run: <= 2 loops x 2 executors on ~24 examples).
+# Spends real tokens (a small run: <= 2 loops x 2 executors on 72 examples).
 # CI never runs this; it exists to verify the claude CLI contract end-to-end.
 set -euo pipefail
 
@@ -15,9 +15,14 @@ import pathlib, sys
 
 path = pathlib.Path(sys.argv[1]) / "rigorloop.toml"
 text = path.read_text()
-text = text.replace("max_loops              = 12", "max_loops              = 2")
-text = text.replace("executors_per_loop     = 4", "executors_per_loop     = 2")
-text = text.replace('model      = "claude-sonnet-5"', 'model      = "claude-haiku-4-5-20251001"')
+for old, new in (
+    ("max_loops              = 12", "max_loops              = 2"),
+    ("executors_per_loop     = 4", "executors_per_loop     = 2"),
+    ('model      = "claude-sonnet-5-5"', 'model      = "claude-haiku-5-5"'),
+):
+    # Fail loudly if the scaffold drifts: a silent no-op would spend a full budget.
+    assert old in text, f"scaffold no longer contains {old!r}"
+    text = text.replace(old, new)
 path.write_text(text)
 EOF
 
